@@ -2103,6 +2103,111 @@ COMPAT_SYSCALL_DEFINE6(epoll_pwait, int, epfd,
 }
 #endif
 
+static int do_epoll_pwait2(int epfd, struct epoll_event __user *events,
+			   int maxevents, struct timespec *to,
+			   const sigset_t __user *sigmask, size_t sigsetsize)
+{
+	int error;
+	int timeout_ms = -1;
+	sigset_t ksigmask, sigsaved;
+
+	if (to) {
+		if (!timespec_valid(to))
+			return -EINVAL;
+		if (to->tv_sec == 0 && to->tv_nsec == 0) {
+			timeout_ms = 0;
+		} else {
+			s64 ms = (s64)to->tv_sec * MSEC_PER_SEC +
+				 DIV_ROUND_UP(to->tv_nsec, NSEC_PER_MSEC);
+			timeout_ms = (ms > INT_MAX) ? INT_MAX : (int)ms;
+		}
+	}
+
+	if (sigmask) {
+		if (sigsetsize != sizeof(sigset_t))
+			return -EINVAL;
+		if (copy_from_user(&ksigmask, sigmask, sizeof(ksigmask)))
+			return -EFAULT;
+		sigsaved = current->blocked;
+		set_current_blocked(&ksigmask);
+	}
+
+	error = sys_epoll_wait(epfd, events, maxevents, timeout_ms);
+
+	if (sigmask) {
+		if (error == -EINTR) {
+			memcpy(&current->saved_sigmask, &sigsaved,
+			       sizeof(sigsaved));
+			set_restore_sigmask();
+		} else {
+			set_current_blocked(&sigsaved);
+		}
+	}
+
+	return error;
+}
+
+SYSCALL_DEFINE6(epoll_pwait2, int, epfd, struct epoll_event __user *, events,
+		int, maxevents, const struct timespec __user *, timeout,
+		const sigset_t __user *, sigmask, size_t, sigsetsize)
+{
+	struct timespec to, *to_ptr = NULL;
+
+	if (timeout) {
+		if (copy_from_user(&to, timeout, sizeof(to)))
+			return -EFAULT;
+		to_ptr = &to;
+	}
+
+	return do_epoll_pwait2(epfd, events, maxevents, to_ptr, sigmask,
+			       sigsetsize);
+}
+
+#ifdef CONFIG_COMPAT
+COMPAT_SYSCALL_DEFINE6(epoll_pwait2, int, epfd,
+			struct epoll_event __user *, events,
+			int, maxevents,
+			const struct compat_timespec __user *, timeout,
+			const compat_sigset_t __user *, sigmask,
+			compat_size_t, sigsetsize)
+{
+	struct timespec to, *to_ptr = NULL;
+	compat_sigset_t csigmask;
+	sigset_t ksigmask, sigsaved;
+	long err;
+
+	if (timeout) {
+		if (compat_get_timespec(&to, timeout))
+			return -EFAULT;
+		to_ptr = &to;
+	}
+
+	if (sigmask) {
+		if (sigsetsize != sizeof(compat_sigset_t))
+			return -EINVAL;
+		if (copy_from_user(&csigmask, sigmask, sizeof(csigmask)))
+			return -EFAULT;
+		sigset_from_compat(&ksigmask, &csigmask);
+		sigsaved = current->blocked;
+		set_current_blocked(&ksigmask);
+	}
+
+	err = do_epoll_pwait2(epfd, events, maxevents, to_ptr, NULL, 0);
+
+	if (sigmask) {
+		if (err == -EINTR) {
+			memcpy(&current->saved_sigmask, &sigsaved,
+			       sizeof(sigsaved));
+			set_restore_sigmask();
+		} else {
+			set_current_blocked(&sigsaved);
+		}
+	}
+
+	return err;
+}
+#endif
+
 static int __init eventpoll_init(void)
 {
 	struct sysinfo si;
