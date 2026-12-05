@@ -684,9 +684,6 @@ static int bits_from_user(unsigned long *bits, unsigned int maxbit,
 	int len, i;
 
 	if (compat) {
-		if (maxlen % sizeof(compat_long_t))
-			return -EINVAL;
-
 		len = BITS_TO_LONGS_COMPAT(maxbit) * sizeof(compat_long_t);
 		if (len > maxlen)
 			len = maxlen;
@@ -733,14 +730,9 @@ static int bits_to_user(unsigned long *bits, unsigned int maxbit,
 static int bits_from_user(unsigned long *bits, unsigned int maxbit,
 			  unsigned int maxlen, const void __user *p, int compat)
 {
-	size_t chunk_size = compat ? sizeof(compat_long_t) : sizeof(long);
 	int len;
 
-	if (maxlen % chunk_size)
-		return -EINVAL;
-
-	len = compat ? BITS_TO_LONGS_COMPAT(maxbit) : BITS_TO_LONGS(maxbit);
-	len *= chunk_size;
+	len = BITS_TO_LONGS(maxbit) * sizeof(long);
 	if (len > maxlen)
 		len = maxlen;
 
@@ -765,12 +757,7 @@ static int bits_to_user(unsigned long *bits, unsigned int maxbit,
 static int bits_from_user(unsigned long *bits, unsigned int maxbit,
 			  unsigned int maxlen, const void __user *p, int compat)
 {
-	int len;
-
-	if (maxlen % sizeof(long))
-		return -EINVAL;
-
-	len = BITS_TO_LONGS(maxbit) * sizeof(long);
+	int len = BITS_TO_LONGS(maxbit) * sizeof(long);
 	if (len > maxlen)
 		len = maxlen;
 
