@@ -3167,7 +3167,8 @@ static int check_map_prog_compatibility(struct bpf_map *map,
 {
 	if (prog->type == BPF_PROG_TYPE_PERF_EVENT &&
 	    (map->map_type == BPF_MAP_TYPE_HASH ||
-	     map->map_type == BPF_MAP_TYPE_PERCPU_HASH) &&
+	     map->map_type == BPF_MAP_TYPE_PERCPU_HASH ||
+	     map->map_type == BPF_MAP_TYPE_LPM_TRIE) &&
 	    (map->map_flags & BPF_F_NO_PREALLOC)) {
 		verbose("perf_event programs can only use preallocated hash map\n");
 		return -EINVAL;
