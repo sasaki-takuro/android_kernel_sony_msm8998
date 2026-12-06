@@ -1267,7 +1267,7 @@ static int bpf_prog_get_info_by_fd(struct bpf_prog *prog,
 
 	info.type = prog->type;
 	info.id = prog->aux->id;
-	info.jited_prog_len = 0;
+	info.jited_prog_len = prog->jited_len;
 	info.gpl_compatible = prog->gpl_compatible;
 	info.xlated_prog_len = prog->len * sizeof(struct bpf_insn);
 	memcpy(info.name, prog->aux->name, sizeof(info.name));
