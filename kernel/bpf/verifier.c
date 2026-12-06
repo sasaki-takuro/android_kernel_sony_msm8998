@@ -651,6 +651,45 @@ static int check_map_access(struct bpf_verifier_env *env, u32 regno, int off,
 	return 0;
 }
 
+static int check_map_arg_boundary(struct bpf_verifier_env *env, u32 regno,
+				  int size, bool zero_size_allowed)
+{
+	struct bpf_verifier_state *state = &env->cur_state;
+	struct bpf_reg_state *reg = &state->regs[regno];
+	int off = 0, err;
+
+	if (size < 0 || (size == 0 && !zero_size_allowed)) {
+		verbose("invalid access to map value, size=%d\n", size);
+		return -EACCES;
+	}
+	if (size == 0)
+		return 0;
+
+	if (reg->type == PTR_TO_MAP_VALUE_ADJ) {
+		if (log_level)
+			print_verifier_state(state);
+		env->varlen_map_value_access = true;
+		if (reg->min_value < 0) {
+			verbose("R%d min value is negative, either use unsigned index or do a if (index >=0) check.\n",
+				regno);
+			return -EACCES;
+		}
+		err = check_map_access(env, regno, reg->min_value + off, size);
+		if (err) {
+			verbose("R%d min value is outside of the array range\n",
+				regno);
+			return err;
+		}
+		if (reg->max_value == BPF_REGISTER_MAX_RANGE) {
+			verbose("R%d unbounded memory access, make sure to bounds check any array access into a map\n",
+				regno);
+			return -EACCES;
+		}
+		off += reg->max_value;
+	}
+	return check_map_access(env, regno, off, size);
+}
+
 #define MAX_PACKET_OFF 0xffff
 
 static bool may_access_direct_pkt_data(struct bpf_verifier_env *env,
@@ -1048,6 +1087,10 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 		 */
 		if (type == CONST_IMM && reg->imm == 0)
 			/* final test in check_stack_boundary() */;
+		else if (arg_type == ARG_PTR_TO_STACK &&
+			 (type == PTR_TO_MAP_VALUE ||
+			  type == PTR_TO_MAP_VALUE_ADJ))
+			/* final test in check_map_arg_boundary() */;
 		else if (type != PTR_TO_PACKET && type != expected_type)
 			goto err_type;
 		meta->raw_mode = arg_type == ARG_PTR_TO_RAW_STACK;
@@ -1111,6 +1154,10 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 		}
 		if (regs[regno - 1].type == PTR_TO_PACKET)
 			err = check_packet_access(env, regno - 1, 0, reg->imm);
+		else if (regs[regno - 1].type == PTR_TO_MAP_VALUE ||
+			 regs[regno - 1].type == PTR_TO_MAP_VALUE_ADJ)
+			err = check_map_arg_boundary(env, regno - 1, reg->imm,
+						     zero_size_allowed);
 		else
 			err = check_stack_boundary(env, regno - 1, reg->imm,
 						   zero_size_allowed, meta);
