@@ -218,6 +218,8 @@ enum bpf_attach_type {
 #define BPF_F_RDONLY		(1U << 3)
 #define BPF_F_WRONLY		(1U << 4)
 
+#define BPF_OBJ_NAME_LEN 16U
+
 union bpf_attr {
 	struct { /* anonymous struct used by BPF_MAP_CREATE command */
 		__u32	map_type;	/* one of enum bpf_map_type */
@@ -225,6 +227,12 @@ union bpf_attr {
 		__u32	value_size;	/* size of value in bytes */
 		__u32	max_entries;	/* max number of entries in a map */
 		__u32	map_flags;	/* prealloc or not */
+		__u32	inner_map_fd;	/* fd pointing to the inner map */
+		__u32	numa_node;	/* numa node (effective only if
+					 * BPF_F_NUMA_NODE is set).
+					 */
+		char	map_name[BPF_OBJ_NAME_LEN];
+		__u32	map_ifindex;	/* ifindex of netdev to create on */
 	};
 
 	struct { /* anonymous struct used by BPF_MAP_*_ELEM commands */
@@ -247,7 +255,7 @@ union bpf_attr {
 		__aligned_u64	log_buf;	/* user supplied buffer */
 		__u32		kern_version;	/* checked when prog_type=kprobe */
 		__u32		prog_flags;	/* e.g. BPF_F_STRICT_ALIGNMENT */
-		__aligned_u64	prog_name;	/* name of program */
+		char		prog_name[BPF_OBJ_NAME_LEN];
 		__u32		prog_ifindex;	/* ifindex of netdev to prep for */
 		__u32		expected_attach_type;
 	};
@@ -264,6 +272,22 @@ union bpf_attr {
 		__u32		attach_type;
 		__u32		attach_flags;
 	};
+
+	struct { /* anonymous struct used by BPF_*_GET_*_ID */
+		union {
+			__u32		start_id;
+			__u32		prog_id;
+			__u32		map_id;
+		};
+		__u32		next_id;
+		__u32		open_flags;
+	};
+
+	struct { /* anonymous struct used by BPF_OBJ_GET_INFO_BY_FD */
+		__u32		bpf_fd;
+		__u32		info_len;
+		__aligned_u64	info;
+	} info;
 
 	struct { /* anonymous struct used by BPF_PROG_QUERY command */
 		__u32		target_fd;	/* target object to query */
@@ -823,5 +847,64 @@ struct bpf_lpm_trie_key {
 	__u32	prefixlen;	/* up to 32 for AF_INET, 128 for AF_INET6 */
 	__u8	data[0];	/* Arbitrary size */
 };
+
+#define BPF_TAG_SIZE	8
+
+struct bpf_prog_info {
+	__u32	type;
+	__u32	id;
+	__u8	tag[BPF_TAG_SIZE];
+	__u32	jited_prog_len;
+	__u32	xlated_prog_len;
+	__aligned_u64	jited_prog_insns;
+	__aligned_u64	xlated_prog_insns;
+	__u64	load_time;
+	__u32	created_by_uid;
+	__u32	nr_map_ids;
+	__aligned_u64	map_ids;
+	char	name[BPF_OBJ_NAME_LEN];
+	__u32	ifindex;
+	__u32	gpl_compatible:1;
+	__u32	:31;
+	__u64	netns_dev;
+	__u64	netns_ino;
+	__u32	nr_jited_ksyms;
+	__u32	nr_jited_func_lens;
+	__aligned_u64	jited_ksyms;
+	__aligned_u64	jited_func_lens;
+	__u32	btf_id;
+	__u32	func_info_rec_size;
+	__aligned_u64	func_info;
+	__u32	nr_func_info;
+	__u32	nr_line_info;
+	__aligned_u64	line_info;
+	__aligned_u64	jited_line_info;
+	__u32	nr_jited_line_info;
+	__u32	line_info_rec_size;
+	__u32	jited_line_info_rec_size;
+	__u32	nr_prog_tags;
+	__aligned_u64	prog_tags;
+	__u64	run_time_ns;
+	__u64	run_cnt;
+} __attribute__((aligned(8)));
+
+struct bpf_map_info {
+	__u32	type;
+	__u32	id;
+	__u32	key_size;
+	__u32	value_size;
+	__u32	max_entries;
+	__u32	map_flags;
+	char	name[BPF_OBJ_NAME_LEN];
+	__u32	ifindex;
+	__u32	btf_vmlinux_value_type_id;
+	__u64	netns_dev;
+	__u64	netns_ino;
+	__u32	btf_id;
+	__u32	btf_key_type_id;
+	__u32	btf_value_type_id;
+	__u32	btf_vmlinux_id;
+	__u64	map_extra;
+} __attribute__((aligned(8)));
 
 #endif /* _UAPI__LINUX_BPF_H__ */
