@@ -311,6 +311,10 @@ int inet6_bind(struct socket *sock, struct sockaddr *uaddr, int addr_len)
 	if (snum && snum < PROT_SOCK && !ns_capable(net->user_ns, CAP_NET_BIND_SERVICE))
 		return -EACCES;
 
+	err = BPF_CGROUP_RUN_PROG_INET6_BIND(sk, uaddr);
+	if (err)
+		return err;
+
 	lock_sock(sk);
 
 	/* Check these errors (active socket, double bind). */

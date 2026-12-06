@@ -131,6 +131,10 @@ static int tcp_v6_connect(struct sock *sk, struct sockaddr *uaddr,
 	if (usin->sin6_family != AF_INET6)
 		return -EAFNOSUPPORT;
 
+	err = BPF_CGROUP_RUN_PROG_INET6_CONNECT(sk, uaddr);
+	if (err)
+		return err;
+
 	memset(&fl6, 0, sizeof(fl6));
 
 	if (np->sndflow) {
