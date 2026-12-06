@@ -14,6 +14,7 @@
 #include <linux/slab.h>
 #include <linux/bpf.h>
 #include <linux/bpf-cgroup.h>
+#include <linux/uaccess.h>
 #include <net/sock.h>
 
 DEFINE_STATIC_KEY_FALSE(cgroup_bpf_enabled_key);
@@ -381,6 +382,74 @@ cleanup:
 	/* and restore back old_prog */
 	pl->prog = old_prog;
 	return err;
+}
+
+int __cgroup_bpf_query(struct cgroup *cgrp, const union bpf_attr *attr,
+		       union bpf_attr __user *uattr)
+{
+	__u32 __user *prog_ids = u64_to_user_ptr(attr->query.prog_ids);
+	enum bpf_attach_type type = attr->query.attach_type;
+	u32 flags = attr->query.query_flags;
+	struct bpf_prog_array *effective;
+	struct list_head *progs;
+	struct bpf_prog_list *pl;
+	u32 cnt, total_cnt = 0;
+	int ret = 0;
+
+	effective = rcu_dereference_protected(cgrp->bpf.effective[type],
+					      lockdep_is_held(&cgroup_mutex));
+	progs = &cgrp->bpf.progs[type];
+
+	if (flags & BPF_F_QUERY_EFFECTIVE) {
+		if (effective) {
+			while (effective->progs[total_cnt])
+				total_cnt++;
+		}
+	} else {
+		total_cnt = prog_list_length(progs);
+	}
+
+	if (copy_to_user(&uattr->query.attach_flags,
+			 &cgrp->bpf.flags[type],
+			 sizeof(cgrp->bpf.flags[type])))
+		return -EFAULT;
+
+	if (copy_to_user(&uattr->query.prog_cnt, &total_cnt, sizeof(total_cnt)))
+		return -EFAULT;
+
+	if (attr->query.prog_cnt == 0 || !prog_ids || !total_cnt)
+		return 0;
+
+	if (attr->query.prog_cnt < total_cnt) {
+		total_cnt = attr->query.prog_cnt;
+		ret = -ENOSPC;
+	}
+
+	cnt = 0;
+	if (flags & BPF_F_QUERY_EFFECTIVE) {
+		while (cnt < total_cnt && effective && effective->progs[cnt]) {
+			u32 id = effective->progs[cnt]->aux->id;
+
+			if (copy_to_user(&prog_ids[cnt], &id, sizeof(id)))
+				return -EFAULT;
+			cnt++;
+		}
+	} else {
+		list_for_each_entry(pl, progs, node) {
+			u32 id;
+
+			if (!pl->prog)
+				continue;
+			if (cnt >= total_cnt)
+				break;
+			id = pl->prog->aux->id;
+			if (copy_to_user(&prog_ids[cnt], &id, sizeof(id)))
+				return -EFAULT;
+			cnt++;
+		}
+	}
+
+	return ret;
 }
 
 /**
