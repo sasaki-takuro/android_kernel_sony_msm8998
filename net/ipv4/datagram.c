@@ -37,6 +37,10 @@ int __ip4_datagram_connect(struct sock *sk, struct sockaddr *uaddr, int addr_len
 	if (usin->sin_family != AF_INET)
 		return -EAFNOSUPPORT;
 
+	err = BPF_CGROUP_RUN_PROG_INET4_CONNECT(sk, uaddr);
+	if (err)
+		return err;
+
 	sk_dst_reset(sk);
 
 	oif = sk->sk_bound_dev_if;

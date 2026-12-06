@@ -999,6 +999,19 @@ int udp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
 	}
 	ipc.addr = inet->inet_saddr;
 
+	if (!connected) {
+		err = BPF_CGROUP_RUN_PROG_UDP4_SENDMSG_LOCK(sk, msg->msg_name,
+							    &ipc.addr);
+		if (err)
+			return err;
+		if (msg->msg_name) {
+			DECLARE_SOCKADDR(struct sockaddr_in *, usin,
+					 msg->msg_name);
+			daddr = usin->sin_addr.s_addr;
+			dport = usin->sin_port;
+		}
+	}
+
 	ipc.oif = sk->sk_bound_dev_if;
 
 	sock_tx_timestamp(sk, &ipc.tx_flags);
@@ -1385,6 +1398,8 @@ try_again:
 		memset(sin->sin_zero, 0, sizeof(sin->sin_zero));
 		*addr_len = sizeof(*sin);
 	}
+
+	BPF_CGROUP_RUN_PROG_UDP4_RECVMSG_LOCK(sk, (struct sockaddr *)sin);
 	if (inet->cmsg_flags)
 		ip_cmsg_recv_offset(msg, skb, sizeof(struct udphdr), off);
 
