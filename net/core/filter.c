@@ -28,7 +28,9 @@
 #include <linux/socket.h>
 #include <linux/sock_diag.h>
 #include <linux/in.h>
+#include <linux/in6.h>
 #include <linux/inet.h>
+#include <linux/bpf-cgroup.h>
 #include <linux/netdevice.h>
 #include <linux/if_packet.h>
 #include <linux/gfp.h>
@@ -3211,6 +3213,213 @@ static const struct bpf_verifier_ops cg_sock_ops = {
 	.convert_ctx_access	= sock_filter_convert_ctx_access,
 };
 
+static const struct bpf_func_proto *
+cg_sock_addr_func_proto(enum bpf_func_id func_id)
+{
+	switch (func_id) {
+	case BPF_FUNC_map_lookup_elem:
+		return &bpf_map_lookup_elem_proto;
+	case BPF_FUNC_map_update_elem:
+		return &bpf_map_update_elem_proto;
+	case BPF_FUNC_map_delete_elem:
+		return &bpf_map_delete_elem_proto;
+	case BPF_FUNC_get_current_uid_gid:
+		return &bpf_get_current_uid_gid_proto;
+	case BPF_FUNC_get_current_pid_tgid:
+		return &bpf_get_current_pid_tgid_proto;
+	case BPF_FUNC_get_prandom_u32:
+		return &bpf_get_prandom_u32_proto;
+	case BPF_FUNC_ktime_get_ns:
+		return &bpf_ktime_get_ns_proto;
+	case BPF_FUNC_trace_printk:
+		if (capable(CAP_SYS_ADMIN))
+			return bpf_get_trace_printk_proto();
+		return NULL;
+	default:
+		return NULL;
+	}
+}
+
+static bool sock_addr_is_valid_access(int off, int size,
+				      enum bpf_access_type type,
+				      enum bpf_reg_type *reg_type)
+{
+	if (off < 0 || off + size > sizeof(struct bpf_sock_addr))
+		return false;
+	if (off % size != 0)
+		return false;
+
+	switch (off) {
+	case offsetof(struct bpf_sock_addr, user_family):
+	case offsetof(struct bpf_sock_addr, family):
+	case offsetof(struct bpf_sock_addr, type):
+	case offsetof(struct bpf_sock_addr, protocol):
+		if (type != BPF_READ || size != sizeof(__u32))
+			return false;
+		break;
+	case offsetof(struct bpf_sock_addr, user_ip4):
+	case offsetof(struct bpf_sock_addr, user_port):
+	case offsetof(struct bpf_sock_addr, msg_src_ip4):
+		if (size != sizeof(__u32))
+			return false;
+		break;
+	case offsetof(struct bpf_sock_addr, user_ip6[0]) ...
+	     offsetof(struct bpf_sock_addr, user_ip6[3]):
+	case offsetof(struct bpf_sock_addr, msg_src_ip6[0]) ...
+	     offsetof(struct bpf_sock_addr, msg_src_ip6[3]):
+		if (size != sizeof(__u32) && size != sizeof(__u64))
+			return false;
+		break;
+	default:
+		return false;
+	}
+
+	return true;
+}
+
+static u32 sock_addr_convert_ctx_access(enum bpf_access_type type, int dst_reg,
+					int src_reg, int ctx_off,
+					struct bpf_insn *insn_buf,
+					struct bpf_prog *prog)
+{
+	struct bpf_insn *insn = insn_buf;
+	int off;
+
+	switch (ctx_off) {
+	case offsetof(struct bpf_sock_addr, user_family):
+		*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, uaddr),
+				      dst_reg, src_reg,
+				      offsetof(struct bpf_sock_addr_kern, uaddr));
+		*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct sockaddr, sa_family),
+				      dst_reg, dst_reg,
+				      offsetof(struct sockaddr, sa_family));
+		break;
+
+	case offsetof(struct bpf_sock_addr, user_ip4):
+		off = offsetof(struct sockaddr_in, sin_addr);
+		if (type == BPF_WRITE) {
+			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, uaddr),
+					      BPF_REG_AX, dst_reg,
+					      offsetof(struct bpf_sock_addr_kern, uaddr));
+			*insn++ = BPF_STX_MEM(BPF_W, BPF_REG_AX, src_reg, off);
+		} else {
+			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, uaddr),
+					      dst_reg, src_reg,
+					      offsetof(struct bpf_sock_addr_kern, uaddr));
+			*insn++ = BPF_LDX_MEM(BPF_W, dst_reg, dst_reg, off);
+		}
+		break;
+
+	case offsetof(struct bpf_sock_addr, user_ip6[0]) ...
+	     offsetof(struct bpf_sock_addr, user_ip6[3]):
+		off = offsetof(struct sockaddr_in6, sin6_addr) +
+		      (ctx_off - offsetof(struct bpf_sock_addr, user_ip6[0]));
+		if (type == BPF_WRITE) {
+			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, uaddr),
+					      BPF_REG_AX, dst_reg,
+					      offsetof(struct bpf_sock_addr_kern, uaddr));
+			*insn++ = BPF_STX_MEM(BPF_W, BPF_REG_AX, src_reg, off);
+		} else {
+			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, uaddr),
+					      dst_reg, src_reg,
+					      offsetof(struct bpf_sock_addr_kern, uaddr));
+			*insn++ = BPF_LDX_MEM(BPF_W, dst_reg, dst_reg, off);
+		}
+		break;
+
+	case offsetof(struct bpf_sock_addr, user_port):
+		off = offsetof(struct sockaddr_in, sin_port);
+		BUILD_BUG_ON(offsetof(struct sockaddr_in, sin_port) !=
+			     offsetof(struct sockaddr_in6, sin6_port));
+		if (type == BPF_WRITE) {
+			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, uaddr),
+					      BPF_REG_AX, dst_reg,
+					      offsetof(struct bpf_sock_addr_kern, uaddr));
+			*insn++ = BPF_STX_MEM(BPF_H, BPF_REG_AX, src_reg, off);
+		} else {
+			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, uaddr),
+					      dst_reg, src_reg,
+					      offsetof(struct bpf_sock_addr_kern, uaddr));
+			*insn++ = BPF_LDX_MEM(BPF_H, dst_reg, dst_reg, off);
+		}
+		break;
+
+	case offsetof(struct bpf_sock_addr, family):
+		*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, sk),
+				      dst_reg, src_reg,
+				      offsetof(struct bpf_sock_addr_kern, sk));
+		*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct sock, sk_family),
+				      dst_reg, dst_reg,
+				      offsetof(struct sock, sk_family));
+		break;
+
+	case offsetof(struct bpf_sock_addr, type):
+		off = offsetof(struct sock, sk_write_queue) +
+		      sizeof(struct sk_buff_head);
+		BUILD_BUG_ON(offsetof(struct sock, sk_wmem_queued) -
+			     (offsetof(struct sock, sk_write_queue) +
+			      sizeof(struct sk_buff_head)) != 4);
+		*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, sk),
+				      dst_reg, src_reg,
+				      offsetof(struct bpf_sock_addr_kern, sk));
+		*insn++ = BPF_LDX_MEM(BPF_W, dst_reg, dst_reg, off);
+		*insn++ = BPF_ALU32_IMM(BPF_RSH, dst_reg, 16);
+		*insn++ = BPF_ALU32_IMM(BPF_AND, dst_reg, 0xffff);
+		break;
+
+	case offsetof(struct bpf_sock_addr, protocol):
+		off = offsetof(struct sock, sk_write_queue) +
+		      sizeof(struct sk_buff_head);
+		*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, sk),
+				      dst_reg, src_reg,
+				      offsetof(struct bpf_sock_addr_kern, sk));
+		*insn++ = BPF_LDX_MEM(BPF_W, dst_reg, dst_reg, off);
+		*insn++ = BPF_ALU32_IMM(BPF_RSH, dst_reg, 8);
+		*insn++ = BPF_ALU32_IMM(BPF_AND, dst_reg, 0xff);
+		break;
+
+	case offsetof(struct bpf_sock_addr, msg_src_ip4):
+		if (type == BPF_WRITE) {
+			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, t_ctx),
+					      BPF_REG_AX, dst_reg,
+					      offsetof(struct bpf_sock_addr_kern, t_ctx));
+			*insn++ = BPF_STX_MEM(BPF_W, BPF_REG_AX, src_reg,
+					      offsetof(struct in_addr, s_addr));
+		} else {
+			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, t_ctx),
+					      dst_reg, src_reg,
+					      offsetof(struct bpf_sock_addr_kern, t_ctx));
+			*insn++ = BPF_LDX_MEM(BPF_W, dst_reg, dst_reg,
+					      offsetof(struct in_addr, s_addr));
+		}
+		break;
+
+	case offsetof(struct bpf_sock_addr, msg_src_ip6[0]) ...
+	     offsetof(struct bpf_sock_addr, msg_src_ip6[3]):
+		off = ctx_off - offsetof(struct bpf_sock_addr, msg_src_ip6[0]);
+		if (type == BPF_WRITE) {
+			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, t_ctx),
+					      BPF_REG_AX, dst_reg,
+					      offsetof(struct bpf_sock_addr_kern, t_ctx));
+			*insn++ = BPF_STX_MEM(BPF_W, BPF_REG_AX, src_reg, off);
+		} else {
+			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, t_ctx),
+					      dst_reg, src_reg,
+					      offsetof(struct bpf_sock_addr_kern, t_ctx));
+			*insn++ = BPF_LDX_MEM(BPF_W, dst_reg, dst_reg, off);
+		}
+		break;
+	}
+
+	return insn - insn_buf;
+}
+
+static const struct bpf_verifier_ops cg_sock_addr_ops = {
+	.get_func_proto		= cg_sock_addr_func_proto,
+	.is_valid_access	= sock_addr_is_valid_access,
+	.convert_ctx_access	= sock_addr_convert_ctx_access,
+};
+
 static struct bpf_prog_type_list sk_filter_type __read_mostly = {
 	.ops	= &sk_filter_ops,
 	.type	= BPF_PROG_TYPE_SOCKET_FILTER,
@@ -3241,6 +3450,11 @@ static struct bpf_prog_type_list cg_sock_type __read_mostly = {
 	.type	= BPF_PROG_TYPE_CGROUP_SOCK
 };
 
+static struct bpf_prog_type_list cg_sock_addr_type __read_mostly = {
+	.ops	= &cg_sock_addr_ops,
+	.type	= BPF_PROG_TYPE_CGROUP_SOCK_ADDR
+};
+
 static int __init register_sk_filter_ops(void)
 {
 	bpf_register_prog_type(&sk_filter_type);
@@ -3249,6 +3463,7 @@ static int __init register_sk_filter_ops(void)
 	bpf_register_prog_type(&xdp_type);
 	bpf_register_prog_type(&cg_skb_type);
 	bpf_register_prog_type(&cg_sock_type);
+	bpf_register_prog_type(&cg_sock_addr_type);
 
 	return 0;
 }
