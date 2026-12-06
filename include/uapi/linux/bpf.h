@@ -598,8 +598,73 @@ enum bpf_func_id {
 	 *     inside sk_buff is NULL
 	 */
 	BPF_FUNC_get_socket_uid,
+	BPF_FUNC_set_hash,
+	BPF_FUNC_setsockopt,
+
+	/**
+	 * int bpf_skb_adjust_room(skb, len_diff, mode, flags)
+	 *     Grow or shrink room in skb around network or mac header.
+	 *     @skb: pointer to skb
+	 *     @len_diff: signed length delta in bytes
+	 *     @mode: BPF_ADJ_ROOM_NET or BPF_ADJ_ROOM_MAC
+	 *     @flags: reserved (must be 0)
+	 *     Return: 0 on success or negative error
+	 */
+	BPF_FUNC_skb_adjust_room,
+	BPF_FUNC_redirect_map,
+	BPF_FUNC_sk_redirect_map,
+	BPF_FUNC_sock_map_update,
+	BPF_FUNC_xdp_adjust_meta,
+	BPF_FUNC_perf_event_read_value,
+	BPF_FUNC_perf_prog_read_value,
+	BPF_FUNC_getsockopt,
+	BPF_FUNC_override_return,
+	BPF_FUNC_sock_ops_cb_flags_set,
+	BPF_FUNC_msg_redirect_map,
+	BPF_FUNC_msg_apply_bytes,
+	BPF_FUNC_msg_cork_bytes,
+	BPF_FUNC_msg_pull_data,
+	BPF_FUNC_bind,
+	BPF_FUNC_xdp_adjust_tail,
+	BPF_FUNC_skb_get_xfrm_state,
+	BPF_FUNC_get_stack,
+
+	/**
+	 * int bpf_skb_load_bytes_relative(skb, offset, to, len, start_header)
+	 *     Load bytes from packet relative to MAC or network header.
+	 *     @skb: pointer to skb
+	 *     @offset: offset from start_header
+	 *     @to: destination buffer on stack
+	 *     @len: number of bytes to load
+	 *     @start_header: BPF_HDR_START_MAC or BPF_HDR_START_NET
+	 *     Return: 0 on success or negative error
+	 */
+	BPF_FUNC_skb_load_bytes_relative,
 
 	__BPF_FUNC_MAX_ID,
+};
+
+/* BPF_FUNC_skb_adjust_room flags. */
+enum {
+	BPF_F_ADJ_ROOM_FIXED_GSO	= (1ULL << 0),
+	BPF_F_ADJ_ROOM_ENCAP_L3_IPV4	= (1ULL << 1),
+	BPF_F_ADJ_ROOM_ENCAP_L3_IPV6	= (1ULL << 2),
+	BPF_F_ADJ_ROOM_ENCAP_L4_GRE	= (1ULL << 3),
+	BPF_F_ADJ_ROOM_ENCAP_L4_UDP	= (1ULL << 4),
+};
+#define BPF_F_ADJ_ROOM_ENCAP_L3_MASK	(BPF_F_ADJ_ROOM_ENCAP_L3_IPV4 | \
+					 BPF_F_ADJ_ROOM_ENCAP_L3_IPV6)
+
+/* Mode for BPF_FUNC_skb_adjust_room helper. */
+enum bpf_adj_room_mode {
+	BPF_ADJ_ROOM_NET,
+	BPF_ADJ_ROOM_MAC,
+};
+
+/* Mode for BPF_FUNC_skb_load_bytes_relative helper. */
+enum bpf_hdr_start_off {
+	BPF_HDR_START_MAC,
+	BPF_HDR_START_NET,
 };
 
 /* All flags used by eBPF helper functions, placed here. */
