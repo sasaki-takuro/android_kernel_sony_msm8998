@@ -286,6 +286,7 @@ struct binder_work {
 	enum binder_work_type {
 		BINDER_WORK_TRANSACTION = 1,
 		BINDER_WORK_TRANSACTION_COMPLETE,
+		BINDER_WORK_TRANSACTION_PENDING,
 		BINDER_WORK_RETURN_ERROR,
 		BINDER_WORK_NODE,
 		BINDER_WORK_DEAD_BINDER,
@@ -570,6 +571,11 @@ struct binder_proc {
 	struct binder_context *context;
 	spinlock_t inner_lock;
 	spinlock_t outer_lock;
+	bool is_frozen;
+	bool sync_recv;
+	bool async_recv;
+	wait_queue_head_t freeze_wait;
+	int outstanding_txns;
 };
 
 enum {
@@ -646,6 +652,7 @@ struct binder_transaction {
 	struct binder_thread *to_thread;
 	struct binder_transaction *to_parent;
 	unsigned need_reply:1;
+	unsigned is_outstanding:1;
 	/* unsigned is_dead:1; */	/* not used at the moment */
 
 	struct binder_buffer *buffer;
@@ -992,7 +999,7 @@ static bool binder_has_work_ilocked(struct binder_thread *thread,
 {
 	return thread->process_todo ||
 		thread->looper_need_return ||
-		(do_proc_work &&
+		(do_proc_work && !thread->proc->is_frozen &&
 		 !binder_worklist_empty_ilocked(&thread->proc->todo));
 }
 
@@ -2118,6 +2125,13 @@ static void binder_free_transaction(struct binder_transaction *t)
 		spin_unlock(&t->lock);
 
 		binder_inner_proc_lock(target_proc);
+		if (t->is_outstanding) {
+			t->is_outstanding = 0;
+			target_proc->outstanding_txns--;
+			if (target_proc->outstanding_txns == 0 &&
+			    target_proc->is_frozen)
+				wake_up_interruptible_all(&target_proc->freeze_wait);
+		}
 		if (t->buffer)
 			t->buffer->transaction = NULL;
 		binder_inner_proc_unlock(target_proc);
@@ -2795,9 +2809,9 @@ static int binder_fixup_parent(struct binder_transaction *t,
  * Return:	true if the transactions was successfully queued
  *		false if the target process or thread is dead
  */
-static bool binder_proc_transaction(struct binder_transaction *t,
-				    struct binder_proc *proc,
-				    struct binder_thread *thread)
+static int binder_proc_transaction(struct binder_transaction *t,
+				   struct binder_proc *proc,
+				   struct binder_thread *thread)
 {
 	struct binder_node *node = t->buffer->target_node;
 	struct binder_priority node_prio;
@@ -2820,10 +2834,22 @@ static bool binder_proc_transaction(struct binder_transaction *t,
 
 	binder_inner_proc_lock(proc);
 
+	if (proc->is_frozen) {
+		if (oneway) {
+			proc->async_recv = true;
+			pending_async = true;
+		} else {
+			proc->sync_recv = true;
+			binder_inner_proc_unlock(proc);
+			binder_node_unlock(node);
+			return BR_FROZEN_REPLY;
+		}
+	}
+
 	if (proc->is_dead || (thread && thread->is_dead)) {
 		binder_inner_proc_unlock(proc);
 		binder_node_unlock(node);
-		return false;
+		return BR_DEAD_REPLY;
 	}
 
 	if (!thread && !pending_async)
@@ -2842,10 +2868,12 @@ static bool binder_proc_transaction(struct binder_transaction *t,
 	if (!pending_async)
 		binder_wakeup_thread_ilocked(proc, thread, !oneway /* sync */);
 
+	proc->outstanding_txns++;
+	t->is_outstanding = 1;
 	binder_inner_proc_unlock(proc);
 	binder_node_unlock(node);
 
-	return true;
+	return 0;
 }
 
 /**
@@ -3410,6 +3438,8 @@ static void binder_transaction(struct binder_proc *proc,
 		binder_restore_priority(current, in_reply_to->saved_priority);
 		binder_free_transaction(in_reply_to);
 	} else if (!(t->flags & TF_ONE_WAY)) {
+		int txn_err;
+
 		BUG_ON(t->buffer->async_transaction != 0);
 		binder_inner_proc_lock(proc);
 		/*
@@ -3424,18 +3454,29 @@ static void binder_transaction(struct binder_proc *proc,
 		t->from_parent = thread->transaction_stack;
 		thread->transaction_stack = t;
 		binder_inner_proc_unlock(proc);
-		if (!binder_proc_transaction(t, target_proc, target_thread)) {
+		txn_err = binder_proc_transaction(t, target_proc, target_thread);
+		if (txn_err) {
 			binder_inner_proc_lock(proc);
 			binder_pop_transaction_ilocked(thread, t);
 			binder_inner_proc_unlock(proc);
+			return_error = txn_err;
 			goto err_dead_proc_or_thread;
 		}
 	} else {
+		int txn_err;
+
 		BUG_ON(target_node == NULL);
 		BUG_ON(t->buffer->async_transaction != 1);
+		binder_inner_proc_lock(target_proc);
+		if (target_proc->is_frozen)
+			tcomplete->type = BINDER_WORK_TRANSACTION_PENDING;
+		binder_inner_proc_unlock(target_proc);
 		binder_enqueue_thread_work(thread, tcomplete);
-		if (!binder_proc_transaction(t, target_proc, NULL))
+		txn_err = binder_proc_transaction(t, target_proc, NULL);
+		if (txn_err) {
+			return_error = txn_err;
 			goto err_dead_proc_or_thread;
+		}
 	}
 	if (target_thread)
 		binder_thread_dec_tmpref(target_thread);
@@ -3451,7 +3492,8 @@ static void binder_transaction(struct binder_proc *proc,
 	return;
 
 err_dead_proc_or_thread:
-	return_error = BR_DEAD_REPLY;
+	if (return_error != BR_FROZEN_REPLY)
+		return_error = BR_DEAD_REPLY;
 	return_error_line = __LINE__;
 	binder_dequeue_work(proc, tcomplete);
 err_translate_failed:
@@ -4093,7 +4135,8 @@ static int binder_thread_read(struct binder_proc *proc,
 
 retry:
 	binder_inner_proc_lock(proc);
-	wait_for_proc_work = binder_available_for_proc_work_ilocked(thread);
+	wait_for_proc_work = !proc->is_frozen &&
+		binder_available_for_proc_work_ilocked(thread);
 	binder_inner_proc_unlock(proc);
 
 	thread->looper |= BINDER_LOOPER_STATE_WAITING;
@@ -4176,17 +4219,23 @@ retry:
 
 			binder_stat_br(proc, thread, e->cmd);
 		} break;
-		case BINDER_WORK_TRANSACTION_COMPLETE: {
+		case BINDER_WORK_TRANSACTION_COMPLETE:
+		case BINDER_WORK_TRANSACTION_PENDING: {
+			bool pending = (w->type == BINDER_WORK_TRANSACTION_PENDING);
+
 			binder_inner_proc_unlock(proc);
-			cmd = BR_TRANSACTION_COMPLETE;
+			cmd = pending ? BR_TRANSACTION_PENDING_FROZEN :
+					BR_TRANSACTION_COMPLETE;
 			if (put_user(cmd, (uint32_t __user *)ptr))
 				return -EFAULT;
 			ptr += sizeof(uint32_t);
 
 			binder_stat_br(proc, thread, cmd);
 			binder_debug(BINDER_DEBUG_TRANSACTION_COMPLETE,
-				     "%d:%d BR_TRANSACTION_COMPLETE\n",
-				     proc->pid, thread->pid);
+				     "%d:%d %s\n",
+				     proc->pid, thread->pid,
+				     pending ? "BR_TRANSACTION_PENDING_FROZEN" :
+					       "BR_TRANSACTION_COMPLETE");
 			kfree(w);
 			binder_stats_deleted(BINDER_STAT_TRANSACTION_COMPLETE);
 		} break;
@@ -4473,7 +4522,8 @@ static void binder_release_work(struct binder_proc *proc,
 				"undelivered TRANSACTION_ERROR: %u\n",
 				e->cmd);
 		} break;
-		case BINDER_WORK_TRANSACTION_COMPLETE: {
+		case BINDER_WORK_TRANSACTION_COMPLETE:
+		case BINDER_WORK_TRANSACTION_PENDING: {
 			binder_debug(BINDER_DEBUG_DEAD_TRANSACTION,
 				"undelivered TRANSACTION_COMPLETE\n");
 			kfree(w);
@@ -4864,6 +4914,112 @@ static int binder_ioctl_get_node_debug_info(struct binder_proc *proc,
 	return 0;
 }
 
+static bool binder_txns_pending_ilocked(struct binder_proc *proc)
+{
+	struct rb_node *n;
+	struct binder_thread *thread;
+
+	if (proc->outstanding_txns > 0)
+		return true;
+
+	for (n = rb_first(&proc->threads); n != NULL; n = rb_next(n)) {
+		thread = rb_entry(n, struct binder_thread, rb_node);
+		if (thread->transaction_stack)
+			return true;
+	}
+	return false;
+}
+
+static int binder_ioctl_freeze(struct binder_freeze_info *info,
+			       struct binder_proc *target_proc)
+{
+	int ret = 0;
+
+	if (!info->enable) {
+		struct rb_node *n;
+
+		binder_inner_proc_lock(target_proc);
+		target_proc->sync_recv = false;
+		target_proc->async_recv = false;
+		target_proc->is_frozen = false;
+
+		for (n = rb_first(&target_proc->nodes); n != NULL; n = rb_next(n)) {
+			struct binder_node *node = rb_entry(n, struct binder_node, rb_node);
+			struct binder_work *w;
+
+			if (!list_empty(&node->async_todo)) {
+				w = binder_dequeue_work_head_ilocked(&node->async_todo);
+				if (w)
+					binder_enqueue_work_ilocked(w, &target_proc->todo);
+			}
+		}
+		binder_wakeup_proc_ilocked(target_proc);
+		binder_inner_proc_unlock(target_proc);
+		return 0;
+	}
+
+	binder_inner_proc_lock(target_proc);
+	target_proc->sync_recv = false;
+	target_proc->async_recv = false;
+	target_proc->is_frozen = true;
+	binder_inner_proc_unlock(target_proc);
+
+	if (info->timeout_ms > 0) {
+		ret = wait_event_interruptible_timeout(
+			target_proc->freeze_wait,
+			({
+				bool pending;
+
+				binder_inner_proc_lock(target_proc);
+				pending = binder_txns_pending_ilocked(target_proc);
+				binder_inner_proc_unlock(target_proc);
+				!pending;
+			}),
+			msecs_to_jiffies(info->timeout_ms));
+		if (!ret)
+			ret = -EAGAIN;
+		else if (ret > 0)
+			ret = 0;
+	} else {
+		binder_inner_proc_lock(target_proc);
+		if (binder_txns_pending_ilocked(target_proc))
+			ret = -EAGAIN;
+		binder_inner_proc_unlock(target_proc);
+	}
+
+	if (ret) {
+		binder_inner_proc_lock(target_proc);
+		target_proc->is_frozen = false;
+		binder_wakeup_proc_ilocked(target_proc);
+		binder_inner_proc_unlock(target_proc);
+	}
+
+	return ret;
+}
+
+static int binder_ioctl_get_frozen_info(struct binder_frozen_status_info *info)
+{
+	struct binder_proc *target_proc;
+	bool found = false;
+
+	info->sync_recv = 0;
+	info->async_recv = 0;
+
+	mutex_lock(&binder_procs_lock);
+	hlist_for_each_entry(target_proc, &binder_procs, proc_node) {
+		if (target_proc->pid == info->pid) {
+			binder_inner_proc_lock(target_proc);
+			info->sync_recv |= target_proc->sync_recv;
+			info->async_recv |= target_proc->async_recv;
+			binder_inner_proc_unlock(target_proc);
+			found = true;
+		}
+	}
+	mutex_unlock(&binder_procs_lock);
+
+	return found ? 0 : -EINVAL;
+}
+
 static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	int ret;
@@ -4973,6 +5129,73 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		}
 
 		ret = binder_ioctl_get_node_debug_info(proc, &info);
+		if (ret < 0)
+			goto err;
+
+		if (copy_to_user(ubuf, &info, sizeof(info))) {
+			ret = -EFAULT;
+			goto err;
+		}
+		break;
+	}
+	case BINDER_FREEZE: {
+		struct binder_freeze_info info;
+		struct binder_proc **target_procs = NULL, *target_proc;
+		int target_procs_count = 0, i = 0;
+
+		if (copy_from_user(&info, ubuf, sizeof(info))) {
+			ret = -EFAULT;
+			goto err;
+		}
+
+		mutex_lock(&binder_procs_lock);
+		hlist_for_each_entry(target_proc, &binder_procs, proc_node) {
+			if (target_proc->pid == info.pid)
+				target_procs_count++;
+		}
+
+		if (target_procs_count == 0) {
+			mutex_unlock(&binder_procs_lock);
+			ret = -EINVAL;
+			goto err;
+		}
+
+		target_procs = kcalloc(target_procs_count,
+				       sizeof(struct binder_proc *),
+				       GFP_KERNEL);
+		if (!target_procs) {
+			mutex_unlock(&binder_procs_lock);
+			ret = -ENOMEM;
+			goto err;
+		}
+
+		hlist_for_each_entry(target_proc, &binder_procs, proc_node) {
+			if (target_proc->pid == info.pid) {
+				atomic_inc(&target_proc->tmp_ref);
+				target_procs[i++] = target_proc;
+			}
+		}
+		mutex_unlock(&binder_procs_lock);
+
+		for (i = 0; i < target_procs_count; i++) {
+			if (ret >= 0)
+				ret = binder_ioctl_freeze(&info, target_procs[i]);
+			binder_proc_dec_tmpref(target_procs[i]);
+		}
+		kfree(target_procs);
+		if (ret < 0)
+			goto err;
+		break;
+	}
+	case BINDER_GET_FROZEN_INFO: {
+		struct binder_frozen_status_info info;
+
+		if (copy_from_user(&info, ubuf, sizeof(info))) {
+			ret = -EFAULT;
+			goto err;
+		}
+
+		ret = binder_ioctl_get_frozen_info(&info);
 		if (ret < 0)
 			goto err;
 
@@ -5095,6 +5318,7 @@ static int binder_open(struct inode *nodp, struct file *filp)
 	proc->cred = get_cred(filp->f_cred);
 	mutex_init(&proc->files_lock);
 	INIT_LIST_HEAD(&proc->todo);
+	init_waitqueue_head(&proc->freeze_wait);
 	if (binder_supported_policy(current->policy)) {
 		proc->default_priority.sched_policy = current->policy;
 		proc->default_priority.prio = current->normal_prio;
