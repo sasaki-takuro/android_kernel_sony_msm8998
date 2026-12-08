@@ -245,6 +245,8 @@ static int cgroup_apply_control(struct cgroup *cgrp);
 static void cgroup_finalize_control(struct cgroup *cgrp, int ret);
 static void css_task_iter_advance(struct css_task_iter *it);
 static int cgroup_destroy_locked(struct cgroup *cgrp);
+static void cgroup_freeze_task(struct task_struct *task, bool freeze);
+static void cgroup_update_frozen(struct cgroup *cgrp);
 static struct cgroup_subsys_state *css_create(struct cgroup *cgrp,
 					      struct cgroup_subsys *ss);
 static void css_release(struct percpu_ref *ref);
@@ -766,6 +768,14 @@ static void css_set_move_task(struct task_struct *task,
 		rcu_assign_pointer(task->cgroups, to_cset);
 		list_add_tail(&task->cg_list, use_mg_tasks ? &to_cset->mg_tasks :
 							     &to_cset->tasks);
+	}
+
+	if (from_cset && from_cset->dfl_cgrp != (to_cset ? to_cset->dfl_cgrp : NULL)) {
+		if (task->frozen) {
+			from_cset->dfl_cgrp->frozen_cnt--;
+			if (to_cset)
+				to_cset->dfl_cgrp->frozen_cnt++;
+		}
 	}
 }
 
@@ -2577,9 +2587,15 @@ static int cgroup_taskset_migrate(struct cgroup_taskset *tset,
 		list_for_each_entry_safe(task, tmp_task, &cset->mg_tasks, cg_list) {
 			struct css_set *from_cset = task_css_set(task);
 			struct css_set *to_cset = cset->mg_dst_cset;
+			bool from_frozen = from_cset->dfl_cgrp->e_freeze > 0;
+			bool to_frozen = to_cset->dfl_cgrp->e_freeze > 0;
 
 			get_css_set(to_cset);
 			css_set_move_task(task, from_cset, to_cset, true);
+			if (from_frozen != to_frozen && !(task->flags & PF_KTHREAD))
+				cgroup_freeze_task(task, to_frozen);
+			cgroup_update_frozen(from_cset->dfl_cgrp);
+			cgroup_update_frozen(to_cset->dfl_cgrp);
 			put_css_set_locked(from_cset);
 		}
 	}
@@ -3512,10 +3528,204 @@ out_unlock:
 	return ret ?: nbytes;
 }
 
+static void cgroup_freeze_task(struct task_struct *task, bool freeze)
+{
+	unsigned long flags;
+
+	/* If the task is about to die, don't bother with freezing it. */
+	if (!lock_task_sighand(task, &flags))
+		return;
+
+	if (freeze) {
+		task_set_jobctl_pending(task, JOBCTL_TRAP_FREEZE);
+		signal_wake_up(task, false);
+	} else {
+		task_clear_jobctl_pending(task, JOBCTL_TRAP_FREEZE);
+		signal_wake_up_state(task, TASK_INTERRUPTIBLE);
+	}
+
+	unlock_task_sighand(task, &flags);
+}
+
+static int cgroup_nr_tasks_to_freeze(struct cgroup *cgrp)
+{
+	struct cgrp_cset_link *link;
+	struct task_struct *task;
+	int nr = 0;
+
+	lockdep_assert_held(&css_set_lock);
+
+	list_for_each_entry(link, &cgrp->cset_links, cset_link) {
+		struct css_set *cset = link->cset;
+
+		list_for_each_entry(task, &cset->tasks, cg_list) {
+			if (!(task->flags & (PF_EXITING | PF_KTHREAD)))
+				nr++;
+		}
+		list_for_each_entry(task, &cset->mg_tasks, cg_list) {
+			if (!(task->flags & (PF_EXITING | PF_KTHREAD)))
+				nr++;
+		}
+	}
+	return nr;
+}
+
+static void cgroup_update_frozen(struct cgroup *cgrp)
+{
+	struct cgroup *dsct;
+	bool frozen;
+
+	lockdep_assert_held(&css_set_lock);
+
+	do {
+		if (cgrp->e_freeze > 0) {
+			int nr_tasks = cgroup_nr_tasks_to_freeze(cgrp);
+
+			frozen = (cgrp->frozen_cnt >= nr_tasks);
+			if (frozen) {
+				list_for_each_entry(dsct, &cgrp->self.children,
+						    self.sibling) {
+					if (!cgroup_is_dead(dsct) &&
+					    !cgroup_is_frozen(dsct)) {
+						frozen = false;
+						break;
+					}
+				}
+			}
+		} else {
+			frozen = false;
+		}
+
+		if (frozen) {
+			if (!test_and_set_bit(CGRP_FROZEN, &cgrp->flags))
+				cgroup_file_notify(&cgrp->events_file);
+		} else {
+			if (test_and_clear_bit(CGRP_FROZEN, &cgrp->flags))
+				cgroup_file_notify(&cgrp->events_file);
+		}
+
+		cgrp = cgroup_parent(cgrp);
+	} while (cgrp && cgroup_parent(cgrp));
+}
+
+void cgroup_enter_frozen(void)
+{
+	struct cgroup *cgrp;
+	unsigned long flags;
+
+	if (current->frozen)
+		return;
+
+	spin_lock_irqsave(&css_set_lock, flags);
+	current->frozen = true;
+	cgrp = task_css_set(current)->dfl_cgrp;
+	cgrp->frozen_cnt++;
+	cgroup_update_frozen(cgrp);
+	spin_unlock_irqrestore(&css_set_lock, flags);
+}
+
+void cgroup_leave_frozen(bool always_leave)
+{
+	struct cgroup *cgrp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&css_set_lock, flags);
+	cgrp = task_css_set(current)->dfl_cgrp;
+	if (always_leave || !cgrp->e_freeze) {
+		if (current->frozen) {
+			current->frozen = false;
+			cgrp->frozen_cnt--;
+			cgroup_update_frozen(cgrp);
+		}
+	} else if (!(current->jobctl & JOBCTL_TRAP_FREEZE)) {
+		spin_lock(&current->sighand->siglock);
+		task_set_jobctl_pending(current, JOBCTL_TRAP_FREEZE);
+		set_tsk_thread_flag(current, TIF_SIGPENDING);
+		spin_unlock(&current->sighand->siglock);
+	}
+	spin_unlock_irqrestore(&css_set_lock, flags);
+}
+
+static void cgroup_freeze_tasks(struct cgroup *cgrp, bool freeze)
+{
+	struct css_task_iter it;
+	struct task_struct *task;
+
+	css_task_iter_start(&cgrp->self, &it);
+	while ((task = css_task_iter_next(&it))) {
+		if (task->flags & PF_KTHREAD)
+			continue;
+		cgroup_freeze_task(task, freeze);
+	}
+	css_task_iter_end(&it);
+}
+
+static void cgroup_freeze(struct cgroup *cgrp, bool freeze)
+{
+	struct cgroup *dsct;
+	struct cgroup_subsys_state *d_css;
+	int delta = freeze ? 1 : -1;
+
+	lockdep_assert_held(&cgroup_mutex);
+
+	if (freeze)
+		set_bit(CGRP_FREEZE, &cgrp->flags);
+	else
+		clear_bit(CGRP_FREEZE, &cgrp->flags);
+
+	cgroup_for_each_live_descendant_pre(dsct, d_css, cgrp) {
+		dsct->e_freeze += delta;
+		WARN_ON_ONCE(dsct->e_freeze < 0);
+
+		if ((freeze && dsct->e_freeze == 1) ||
+		    (!freeze && dsct->e_freeze == 0)) {
+			cgroup_freeze_tasks(dsct, freeze);
+			spin_lock_irq(&css_set_lock);
+			cgroup_update_frozen(dsct);
+			spin_unlock_irq(&css_set_lock);
+		}
+	}
+}
+
+static int cgroup_freeze_show(struct seq_file *seq, void *v)
+{
+	struct cgroup *cgrp = seq_css(seq)->cgroup;
+
+	seq_printf(seq, "%d\n", test_bit(CGRP_FREEZE, &cgrp->flags));
+	return 0;
+}
+
+static ssize_t cgroup_freeze_write(struct kernfs_open_file *of,
+				   char *buf, size_t nbytes, loff_t off)
+{
+	struct cgroup *cgrp;
+	ssize_t ret;
+	int freeze;
+
+	ret = kstrtoint(strstrip(buf), 0, &freeze);
+	if (ret)
+		return ret;
+
+	if (freeze < 0 || freeze > 1)
+		return -ERANGE;
+
+	cgrp = cgroup_kn_lock_live(of->kn, false);
+	if (!cgrp)
+		return -ENOENT;
+
+	if ((bool)freeze != test_bit(CGRP_FREEZE, &cgrp->flags))
+		cgroup_freeze(cgrp, freeze);
+
+	cgroup_kn_unlock(of->kn);
+	return nbytes;
+}
+
 static int cgroup_events_show(struct seq_file *seq, void *v)
 {
-	seq_printf(seq, "populated %d\n",
-		   cgroup_is_populated(seq_css(seq)->cgroup));
+	struct cgroup *cgrp = seq_css(seq)->cgroup;
+
+	seq_printf(seq, "populated %d\n", cgroup_is_populated(cgrp));
+	seq_printf(seq, "frozen %d\n", cgroup_is_frozen(cgrp));
 	return 0;
 }
 
@@ -4972,6 +5182,12 @@ static struct cftype cgroup_dfl_base_files[] = {
 		.file_offset = offsetof(struct cgroup, events_file),
 		.seq_show = cgroup_events_show,
 	},
+	{
+		.name = "cgroup.freeze",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = cgroup_freeze_show,
+		.write = cgroup_freeze_write,
+	},
 	{ }	/* terminate */
 };
 
@@ -5330,6 +5546,11 @@ static struct cgroup *cgroup_create(struct cgroup *parent)
 
 	if (test_bit(CGRP_CPUSET_CLONE_CHILDREN, &parent->flags))
 		set_bit(CGRP_CPUSET_CLONE_CHILDREN, &cgrp->flags);
+
+	if (parent->e_freeze > 0) {
+		cgrp->e_freeze = parent->e_freeze;
+		set_bit(CGRP_FROZEN, &cgrp->flags);
+	}
 
 	cgrp->self.serial_nr = css_serial_nr_next++;
 
@@ -6038,6 +6259,11 @@ void cgroup_post_fork(struct task_struct *child)
 		if (list_empty(&child->cg_list)) {
 			get_css_set(cset);
 			css_set_move_task(child, NULL, cset, false);
+			if (cset->dfl_cgrp->e_freeze > 0 &&
+			    !(child->flags & PF_KTHREAD)) {
+				cgroup_freeze_task(child, true);
+				cgroup_update_frozen(cset->dfl_cgrp);
+			}
 		}
 		spin_unlock_irq(&css_set_lock);
 	}
@@ -6088,6 +6314,8 @@ void cgroup_exit(struct task_struct *tsk)
 
 	if (!list_empty(&tsk->cg_list)) {
 		css_set_move_task(tsk, cset, NULL, false);
+		if (cset->dfl_cgrp->e_freeze > 0)
+			cgroup_update_frozen(cset->dfl_cgrp);
 	} else {
 		get_css_set(cset);
 	}
