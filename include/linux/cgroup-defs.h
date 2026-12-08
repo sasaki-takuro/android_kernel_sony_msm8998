@@ -60,6 +60,10 @@ enum {
 	 * specified at mount time and thus is implemented here.
 	 */
 	CGRP_CPUSET_CLONE_CHILDREN,
+	/* Control group has to be frozen. */
+	CGRP_FREEZE,
+	/* Cgroup is frozen. */
+	CGRP_FROZEN,
 };
 
 /* cgroup_root->flags */
@@ -253,6 +257,18 @@ struct cgroup {
 	 * task in this cgroup or its subtree.
 	 */
 	int populated_cnt;
+
+	/*
+	 * Count of frozen tasks and frozen descendants.
+	 * Protected by css_set_lock.
+	 */
+	int frozen_cnt;
+
+	/*
+	 * Effective freeze state (> 0 if frozen by self or ancestor).
+	 * Protected by cgroup_mutex.
+	 */
+	int e_freeze;
 
 	struct kernfs_node *kn;		/* cgroup kernfs entry */
 	struct cgroup_file procs_file;	/* handle for "cgroup.procs" */

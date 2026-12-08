@@ -577,6 +577,11 @@ static inline bool cgroup_is_populated(struct cgroup *cgrp)
 	return cgrp->populated_cnt;
 }
 
+static inline bool cgroup_is_frozen(struct cgroup *cgrp)
+{
+	return test_bit(CGRP_FROZEN, &cgrp->flags);
+}
+
 /* returns ino associated with a cgroup */
 static inline ino_t cgroup_ino(struct cgroup *cgrp)
 {
