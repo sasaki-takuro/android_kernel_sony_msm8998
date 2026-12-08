@@ -109,6 +109,13 @@ extern void cgroup_post_fork(struct task_struct *p);
 void cgroup_exit(struct task_struct *p);
 void cgroup_free(struct task_struct *p);
 
+void cgroup_enter_frozen(void);
+void cgroup_leave_frozen(bool always_leave);
+static inline bool cgroup_task_frozen(struct task_struct *task)
+{
+	return task->frozen;
+}
+
 int cgroup_init_early(void);
 int cgroup_init(void);
 
@@ -657,6 +664,13 @@ static inline void cgroup_cancel_fork(struct task_struct *p) {}
 static inline void cgroup_post_fork(struct task_struct *p) {}
 static inline void cgroup_exit(struct task_struct *p) {}
 static inline void cgroup_free(struct task_struct *p) {}
+
+static inline void cgroup_enter_frozen(void) {}
+static inline void cgroup_leave_frozen(bool always_leave) {}
+static inline bool cgroup_task_frozen(struct task_struct *task)
+{
+	return false;
+}
 
 static inline int cgroup_init_early(void) { return 0; }
 static inline int cgroup_init(void) { return 0; }
