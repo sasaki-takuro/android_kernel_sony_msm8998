@@ -1182,15 +1182,6 @@ do_udp_sendmsg:
 	if (len > INT_MAX - sizeof(struct udphdr))
 		return -EMSGSIZE;
 
-	if (sin6) {
-		memset(&fl6.saddr, 0, sizeof(fl6.saddr));
-		err = BPF_CGROUP_RUN_PROG_UDP6_SENDMSG_LOCK(sk, msg->msg_name,
-							    &fl6.saddr);
-		if (err)
-			return err;
-		daddr = &sin6->sin6_addr;
-	}
-
 	getfrag  =  is_udplite ?  udplite_getfrag : ip_generic_getfrag;
 	if (up->pending) {
 		/*
@@ -1215,6 +1206,11 @@ do_udp_sendmsg:
 	if (sin6) {
 		if (sin6->sin6_port == 0)
 			return -EINVAL;
+
+		err = BPF_CGROUP_RUN_PROG_UDP6_SENDMSG_LOCK(sk, msg->msg_name,
+							    &fl6.saddr);
+		if (err)
+			return err;
 
 		fl6.fl6_dport = sin6->sin6_port;
 		daddr = &sin6->sin6_addr;
