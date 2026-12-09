@@ -2823,15 +2823,6 @@ static int binder_proc_transaction(struct binder_transaction *t,
 	node_prio.prio = node->min_priority;
 	node_prio.sched_policy = node->sched_policy;
 
-	if (oneway) {
-		BUG_ON(thread);
-		if (node->has_async_transaction) {
-			pending_async = true;
-		} else {
-			node->has_async_transaction = true;
-		}
-	}
-
 	binder_inner_proc_lock(proc);
 
 	if (proc->is_frozen) {
@@ -2850,6 +2841,15 @@ static int binder_proc_transaction(struct binder_transaction *t,
 		binder_inner_proc_unlock(proc);
 		binder_node_unlock(node);
 		return BR_DEAD_REPLY;
+	}
+
+	if (oneway && !proc->is_frozen) {
+		BUG_ON(thread);
+		if (node->has_async_transaction) {
+			pending_async = true;
+		} else {
+			node->has_async_transaction = true;
+		}
 	}
 
 	if (!thread && !pending_async)
@@ -4937,6 +4937,7 @@ static int binder_ioctl_freeze(struct binder_freeze_info *info,
 
 	if (!info->enable) {
 		struct rb_node *n;
+		struct binder_node *last_node = NULL;
 
 		binder_inner_proc_lock(target_proc);
 		target_proc->sync_recv = false;
@@ -4947,14 +4948,31 @@ static int binder_ioctl_freeze(struct binder_freeze_info *info,
 			struct binder_node *node = rb_entry(n, struct binder_node, rb_node);
 			struct binder_work *w;
 
-			if (!list_empty(&node->async_todo)) {
+			if (node->has_async_transaction || list_empty(&node->async_todo))
+				continue;
+
+			binder_inc_node_tmpref_ilocked(node);
+			binder_inner_proc_unlock(target_proc);
+			if (last_node)
+				binder_put_node(last_node);
+			binder_node_inner_lock(node);
+			if (node->proc == target_proc &&
+			    !node->has_async_transaction &&
+			    !list_empty(&node->async_todo)) {
 				w = binder_dequeue_work_head_ilocked(&node->async_todo);
-				if (w)
+				if (w) {
+					node->has_async_transaction = true;
 					binder_enqueue_work_ilocked(w, &target_proc->todo);
+				}
 			}
+			binder_node_inner_unlock(node);
+			last_node = node;
+			binder_inner_proc_lock(target_proc);
 		}
 		binder_wakeup_proc_ilocked(target_proc);
 		binder_inner_proc_unlock(target_proc);
+		if (last_node)
+			binder_put_node(last_node);
 		return 0;
 	}
 
