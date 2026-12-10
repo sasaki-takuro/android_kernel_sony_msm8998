@@ -479,6 +479,14 @@ struct sock *tcp_create_openreq_child(const struct sock *sk,
 		newtp->retrans_out = 0;
 		newtp->sacked_out = 0;
 		newtp->fackets_out = 0;
+		newtp->delivered = 0;
+		newtp->delivered_mstamp.v64 = 0;
+		newtp->first_tx_mstamp.v64 = 0;
+		newtp->rate_delivered = 0;
+		newtp->rate_interval_us = 0;
+		newtp->rate_app_limited = 0;
+		newtp->app_limited = 0;
+		newtp->lost = 0;
 		newtp->snd_ssthresh = TCP_INFINITE_SSTHRESH;
 		tcp_enable_early_retrans(newtp);
 		newtp->tlp_high_seq = 0;
