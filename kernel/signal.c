@@ -2191,7 +2191,7 @@ static void do_freezer_trap(void)
 	clear_thread_flag(TIF_SIGPENDING);
 	cgroup_enter_frozen();
 	spin_unlock_irq(&current->sighand->siglock);
-	schedule();
+	freezable_schedule();
 	cgroup_leave_frozen(false);
 }
 
