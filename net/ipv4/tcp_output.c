@@ -906,6 +906,7 @@ static int __tcp_transmit_skb(struct sock *sk, struct sk_buff *skb,
 
 	if (clone_it) {
 		skb_mstamp_get(&skb->skb_mstamp);
+		tcp_rate_skb_sent(sk, skb);
 
 		if (unlikely(skb_cloned(skb)))
 			skb = pskb_copy(skb, gfp_mask);
@@ -1548,7 +1549,8 @@ static bool tcp_nagle_check(bool partial, const struct tcp_sock *tp,
  */
 static u32 tcp_tso_autosize(const struct sock *sk, unsigned int mss_now)
 {
-	u32 bytes, segs;
+	const struct inet_connection_sock *icsk = inet_csk(sk);
+	u32 bytes, segs, min_tso;
 
 	bytes = min(sk->sk_pacing_rate >> 10,
 		    sk->sk_gso_max_size - 1 - MAX_TCP_HEADER);
@@ -1558,7 +1560,10 @@ static u32 tcp_tso_autosize(const struct sock *sk, unsigned int mss_now)
 	 * This preserves ACK clocking and is consistent
 	 * with tcp_tso_should_defer() heuristic.
 	 */
-	segs = max_t(u32, bytes / mss_now, sysctl_tcp_min_tso_segs);
+	min_tso = icsk->icsk_ca_ops->min_tso_segs ?
+		  icsk->icsk_ca_ops->min_tso_segs(sk) :
+		  sysctl_tcp_min_tso_segs;
+	segs = max_t(u32, bytes / mss_now, min_tso);
 
 	return min_t(u32, segs, sk->sk_gso_max_segs);
 }
@@ -2059,6 +2064,7 @@ static bool tcp_write_xmit(struct sock *sk, unsigned int mss_now, int nonagle,
 		}
 	}
 
+	tcp_rate_check_app_limited(sk);
 	max_segs = tcp_tso_autosize(sk, mss_now);
 	while ((skb = tcp_send_head(sk))) {
 		unsigned int limit;
