@@ -649,7 +649,7 @@ static bool pe_prog_is_valid_access(int off, int size, enum bpf_access_type type
 static u32 pe_prog_convert_ctx_access(enum bpf_access_type type, int dst_reg,
 				      int src_reg, int ctx_off,
 				      struct bpf_insn *insn_buf,
-				      struct bpf_prog *prog)
+				      struct bpf_prog *prog, u32 size)
 {
 	struct bpf_insn *insn = insn_buf;
 
