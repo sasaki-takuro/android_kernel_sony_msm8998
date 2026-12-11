@@ -529,6 +529,74 @@ static struct psi_group *iterate_groups(struct task_struct *task, void **iter)
 	return &psi_system;
 }
 
+void psi_enqueue(struct task_struct *p, bool wakeup)
+{
+	int clear = 0, set = TSK_RUNNING;
+
+	if (static_branch_likely(&psi_disabled))
+		return;
+
+	if (!p->pid)
+		return;
+
+	if (wakeup) {
+		if (p->psi_flags & TSK_IOWAIT)
+			clear |= TSK_IOWAIT;
+	} else if (p->psi_flags & TSK_MEMSTALL) {
+		struct psi_group *group;
+		void *iter = NULL;
+		int cpu = task_cpu(p);
+
+		while ((group = iterate_groups(p, &iter)))
+			psi_group_change(group, cpu, 0, TSK_MEMSTALL, true);
+	}
+
+	psi_task_change(p, clear, set);
+}
+
+void psi_dequeue(struct task_struct *p, bool sleep)
+{
+	int clear = TSK_RUNNING;
+
+	if (static_branch_likely(&psi_disabled))
+		return;
+
+	if (!p->pid)
+		return;
+
+	/*
+	 * When a task sleeps, psi_task_switch() clears TSK_RUNNING and sets
+	 * TSK_IOWAIT atomically with clearing TSK_ONCPU.
+	 */
+	if (sleep)
+		return;
+
+	if (p->psi_flags & TSK_MEMSTALL) {
+		struct psi_group *group;
+		void *iter = NULL;
+		int cpu = task_cpu(p);
+
+		while ((group = iterate_groups(p, &iter)))
+			psi_group_change(group, cpu, TSK_MEMSTALL, 0, false);
+	}
+
+	psi_task_change(p, clear, 0);
+}
+
+void psi_ttwu_dequeue(struct task_struct *p)
+{
+	if (static_branch_likely(&psi_disabled))
+		return;
+
+	/*
+	 * If the task is being migrated to another CPU during wakeup, clear
+	 * its sleep-state flags (such as TSK_IOWAIT) on the source CPU before
+	 * set_task_cpu() updates task_cpu(p).
+	 */
+	if (unlikely(p->psi_flags))
+		psi_task_change(p, p->psi_flags, 0);
+}
+
 void psi_task_change(struct task_struct *task, int clear, int set)
 {
 	int cpu = task_cpu(task);
