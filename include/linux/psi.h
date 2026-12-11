@@ -17,6 +17,10 @@ extern struct psi_group psi_system;
 
 void psi_init(void);
 
+void psi_enqueue(struct task_struct *p, bool wakeup);
+void psi_dequeue(struct task_struct *p, bool sleep);
+void psi_ttwu_dequeue(struct task_struct *p);
+
 void psi_task_change(struct task_struct *task, int clear, int set);
 void psi_task_switch(struct task_struct *prev, struct task_struct *next,
 		     bool sleep);
@@ -41,6 +45,9 @@ void cgroup_move_task(struct task_struct *p, struct css_set *to);
 #else /* CONFIG_PSI */
 
 static inline void psi_init(void) {}
+static inline void psi_enqueue(struct task_struct *p, bool wakeup) {}
+static inline void psi_dequeue(struct task_struct *p, bool sleep) {}
+static inline void psi_ttwu_dequeue(struct task_struct *p) {}
 static inline void psi_task_change(struct task_struct *task, int clear, int set) {}
 static inline void psi_task_switch(struct task_struct *prev,
 				   struct task_struct *next, bool sleep) {}
