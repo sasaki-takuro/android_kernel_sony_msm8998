@@ -3158,7 +3158,7 @@ EXPORT_SYMBOL_GPL(bpf_warn_invalid_xdp_action);
 static u32 sk_filter_convert_ctx_access(enum bpf_access_type type, int dst_reg,
 					int src_reg, int ctx_off,
 					struct bpf_insn *insn_buf,
-					struct bpf_prog *prog)
+					struct bpf_prog *prog, u32 size)
 {
 	struct bpf_insn *insn = insn_buf;
 
@@ -3310,7 +3310,7 @@ static u32 sock_filter_convert_ctx_access(enum bpf_access_type type,
 				  int dst_reg, int src_reg,
 					  int ctx_off,
 					  struct bpf_insn *insn_buf,
-					  struct bpf_prog *prog)
+					  struct bpf_prog *prog, u32 size)
 {
 	struct bpf_insn *insn = insn_buf;
 
@@ -3333,7 +3333,7 @@ static u32 sock_filter_convert_ctx_access(enum bpf_access_type type,
 static u32 tc_cls_act_convert_ctx_access(enum bpf_access_type type, int dst_reg,
 					 int src_reg, int ctx_off,
 					 struct bpf_insn *insn_buf,
-					 struct bpf_prog *prog)
+					 struct bpf_prog *prog, u32 size)
 {
 	struct bpf_insn *insn = insn_buf;
 
@@ -3349,7 +3349,7 @@ static u32 tc_cls_act_convert_ctx_access(enum bpf_access_type type, int dst_reg,
 		break;
 	default:
 		return sk_filter_convert_ctx_access(type, dst_reg, src_reg,
-						    ctx_off, insn_buf, prog);
+						    ctx_off, insn_buf, prog, size);
 	}
 
 	return insn - insn_buf;
@@ -3358,7 +3358,7 @@ static u32 tc_cls_act_convert_ctx_access(enum bpf_access_type type, int dst_reg,
 static u32 xdp_convert_ctx_access(enum bpf_access_type type, int dst_reg,
 				  int src_reg, int ctx_off,
 				  struct bpf_insn *insn_buf,
-				  struct bpf_prog *prog)
+				  struct bpf_prog *prog, u32 size)
 {
 	struct bpf_insn *insn = insn_buf;
 
@@ -3476,7 +3476,7 @@ static bool sock_addr_is_valid_access(int off, int size,
 static u32 sock_addr_convert_ctx_access(enum bpf_access_type type, int dst_reg,
 					int src_reg, int ctx_off,
 					struct bpf_insn *insn_buf,
-					struct bpf_prog *prog)
+					struct bpf_prog *prog, u32 size)
 {
 	struct bpf_insn *insn = insn_buf;
 	int off;
@@ -3514,12 +3514,12 @@ static u32 sock_addr_convert_ctx_access(enum bpf_access_type type, int dst_reg,
 			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, uaddr),
 					      BPF_REG_AX, dst_reg,
 					      offsetof(struct bpf_sock_addr_kern, uaddr));
-			*insn++ = BPF_STX_MEM(BPF_W, BPF_REG_AX, src_reg, off);
+			*insn++ = BPF_STX_MEM(size, BPF_REG_AX, src_reg, off);
 		} else {
 			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, uaddr),
 					      dst_reg, src_reg,
 					      offsetof(struct bpf_sock_addr_kern, uaddr));
-			*insn++ = BPF_LDX_MEM(BPF_W, dst_reg, dst_reg, off);
+			*insn++ = BPF_LDX_MEM(size, dst_reg, dst_reg, off);
 		}
 		break;
 
@@ -3597,12 +3597,12 @@ static u32 sock_addr_convert_ctx_access(enum bpf_access_type type, int dst_reg,
 			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, t_ctx),
 					      BPF_REG_AX, dst_reg,
 					      offsetof(struct bpf_sock_addr_kern, t_ctx));
-			*insn++ = BPF_STX_MEM(BPF_W, BPF_REG_AX, src_reg, off);
+			*insn++ = BPF_STX_MEM(size, BPF_REG_AX, src_reg, off);
 		} else {
 			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, t_ctx),
 					      dst_reg, src_reg,
 					      offsetof(struct bpf_sock_addr_kern, t_ctx));
-			*insn++ = BPF_LDX_MEM(BPF_W, dst_reg, dst_reg, off);
+			*insn++ = BPF_LDX_MEM(size, dst_reg, dst_reg, off);
 		}
 		break;
 	}

@@ -177,7 +177,8 @@ struct bpf_verifier_ops {
 			    const struct bpf_prog *prog);
 	u32 (*convert_ctx_access)(enum bpf_access_type type, int dst_reg,
 				  int src_reg, int ctx_off,
-				  struct bpf_insn *insn, struct bpf_prog *prog);
+				  struct bpf_insn *insn, struct bpf_prog *prog,
+				  u32 size);
 };
 
 struct bpf_prog_type_list {

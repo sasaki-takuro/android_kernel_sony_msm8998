@@ -3475,7 +3475,8 @@ static int convert_ctx_accesses(struct bpf_verifier_env *env)
 			continue;
 
 		cnt = ops->convert_ctx_access(type, insn->dst_reg, insn->src_reg,
-					      insn->off, insn_buf, env->prog);
+					      insn->off, insn_buf, env->prog,
+					      BPF_SIZE(insn->code));
 		if (cnt == 0 || cnt >= ARRAY_SIZE(insn_buf)) {
 			verbose("bpf verifier is misconfigured\n");
 			return -EINVAL;
