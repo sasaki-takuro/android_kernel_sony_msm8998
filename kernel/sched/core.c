@@ -2503,6 +2503,7 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 	__sched_fork(clone_flags, p);
 #ifdef CONFIG_PSI
 	p->psi_flags = 0;
+	p->psi_memstall_migrated = 0;
 #endif
 	/*
 	 * We mark the process as NEW here. This guarantees that
