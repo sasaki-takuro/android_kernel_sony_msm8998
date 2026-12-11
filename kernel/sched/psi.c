@@ -508,16 +508,13 @@ static struct psi_group *iterate_groups(struct task_struct *task, void **iter)
 	struct cgroup *cgrp = NULL;
 
 	if (!*iter)
-		cgrp = task_cgroup(task, 0);
+		cgrp = task_dfl_cgroup(task);
 	else if (*iter == &psi_system)
 		return NULL;
 	else
 		cgrp = cgroup_parent((struct cgroup *)*iter);
 
-	while (cgrp && !cgroup_parent(cgrp))
-		cgrp = cgroup_parent(cgrp);
-
-	if (cgrp) {
+	if (cgrp && cgroup_parent(cgrp)) {
 		*iter = cgrp;
 		return &cgrp->psi;
 	}
@@ -757,7 +754,7 @@ void psi_cgroup_free(struct cgroup *cgrp)
 void cgroup_move_task(struct task_struct *task, struct css_set *to)
 {
 	unsigned int task_flags;
-	struct rq_flags rf;
+	unsigned long flags;
 	struct rq *rq;
 
 	if (static_branch_likely(&psi_disabled)) {
@@ -765,7 +762,7 @@ void cgroup_move_task(struct task_struct *task, struct css_set *to)
 		return;
 	}
 
-	rq = task_rq_lock(task, &rf);
+	rq = task_rq_lock(task, &flags);
 
 	task_flags = task->psi_flags;
 	if (task_flags)
@@ -776,7 +773,7 @@ void cgroup_move_task(struct task_struct *task, struct css_set *to)
 	if (task_flags)
 		psi_task_change(task, 0, task_flags);
 
-	task_rq_unlock(rq, task, &rf);
+	task_rq_unlock(rq, task, &flags);
 }
 #endif /* CONFIG_CGROUPS */
 
