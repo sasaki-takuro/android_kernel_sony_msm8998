@@ -1762,6 +1762,7 @@ struct task_struct {
 	unsigned in_iowait:1;
 #ifdef CONFIG_PSI
 	unsigned int psi_flags;
+	unsigned int psi_memstall_migrated:1;
 #endif
 #ifdef CONFIG_CGROUPS
 	unsigned frozen:1;

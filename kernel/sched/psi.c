@@ -539,6 +539,10 @@ void psi_enqueue(struct task_struct *p, bool wakeup)
 	if (wakeup) {
 		if (p->psi_flags & TSK_IOWAIT)
 			clear |= TSK_IOWAIT;
+		if (unlikely(p->psi_memstall_migrated)) {
+			p->psi_memstall_migrated = 0;
+			set |= TSK_MEMSTALL;
+		}
 	} else if (p->psi_flags & TSK_MEMSTALL) {
 		struct psi_group *group;
 		void *iter = NULL;
@@ -590,8 +594,18 @@ void psi_ttwu_dequeue(struct task_struct *p)
 	 * its sleep-state flags (such as TSK_IOWAIT) on the source CPU before
 	 * set_task_cpu() updates task_cpu(p).
 	 */
-	if (unlikely(p->psi_flags))
-		psi_task_change(p, p->psi_flags, 0);
+	if (unlikely(p->psi_flags & (TSK_IOWAIT | TSK_MEMSTALL))) {
+		struct rq *rq = cpu_rq(task_cpu(p));
+		unsigned int clear;
+
+		raw_spin_lock(&rq->lock);
+		clear = p->psi_flags & (TSK_IOWAIT | TSK_MEMSTALL);
+		if (clear & TSK_MEMSTALL)
+			p->psi_memstall_migrated = 1;
+		if (clear)
+			psi_task_change(p, clear, 0);
+		raw_spin_unlock(&rq->lock);
+	}
 }
 
 void psi_task_change(struct task_struct *task, int clear, int set)
