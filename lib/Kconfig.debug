@@ -158,6 +158,13 @@ config DEBUG_INFO_SPLIT
 	  to know about the .dwo files and include them.
 	  Incompatible with older versions of ccache.
 
+config DEBUG_INFO_BTF
+	bool "Generate BTF typeinfo"
+	depends on DEBUG_INFO && !DEBUG_INFO_SPLIT && !DEBUG_INFO_REDUCED
+	help
+	  Generate deduplicated BTF type information from DWARF debug info.
+	  Requires pahole v1.13 or later.
+
 config DEBUG_INFO_DWARF4
 	bool "Generate dwarf4 debuginfo"
 	depends on DEBUG_INFO
