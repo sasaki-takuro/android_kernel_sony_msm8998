@@ -183,6 +183,23 @@ sortextable()
 	${objtree}/scripts/sortextable ${1}
 }
 
+# Generate .BTF section object from DWARF debug info in ${1}
+gen_btf()
+{
+	local pahole_bin="${PAHOLE:-pahole}"
+
+	if ! command -v "${pahole_bin}" >/dev/null 2>&1; then
+		echo >&2 "BTF: ${pahole_bin} not found (required by CONFIG_DEBUG_INFO_BTF)"
+		return 1
+	fi
+
+	info BTF ${2}
+	${pahole_bin} -J ${1}
+	${OBJCOPY} -O binary --only-section=.BTF ${1} .btf.vmlinux.bin
+	printf '.section .BTF,"a",%%progbits\n.incbin ".btf.vmlinux.bin"\n' | \
+		${CC} ${KBUILD_AFLAGS} ${KBUILD_AFLAGS_KERNEL} -c -x assembler - -o ${2}
+}
+
 # Delete output files in case of error
 cleanup()
 {
@@ -191,6 +208,7 @@ cleanup()
 	rm -f .tmp_kallsyms*
 	rm -f .tmp_version
 	rm -f .tmp_vmlinux*
+	rm -f .btf.vmlinux.bin .btf.vmlinux.bin.o
 	rm -f built-in.o
 	rm -f System.map
 	rm -f vmlinux
@@ -280,15 +298,20 @@ if [ -n "${CONFIG_KALLSYMS}" ]; then
 	# a)  Verify that the System.map from vmlinux matches the map from
 	#     ${kallsymso}.
 
+	btf_vmlinux_bin_o=""
 	kallsymso=.tmp_kallsyms2.o
 	kallsyms_vmlinux=.tmp_vmlinux2
 
 	# step 1
 	vmlinux_link "" .tmp_vmlinux1
+	if [ -n "${CONFIG_DEBUG_INFO_BTF}" ]; then
+		gen_btf .tmp_vmlinux1 .btf.vmlinux.bin.o
+		btf_vmlinux_bin_o=.btf.vmlinux.bin.o
+	fi
 	kallsyms .tmp_vmlinux1 .tmp_kallsyms1.o
 
 	# step 2
-	vmlinux_link .tmp_kallsyms1.o .tmp_vmlinux2
+	vmlinux_link ".tmp_kallsyms1.o ${btf_vmlinux_bin_o}" .tmp_vmlinux2
 	kallsyms .tmp_vmlinux2 .tmp_kallsyms2.o
 
 	# step 2a
@@ -296,14 +319,14 @@ if [ -n "${CONFIG_KALLSYMS}" ]; then
 		kallsymso=.tmp_kallsyms3.o
 		kallsyms_vmlinux=.tmp_vmlinux3
 
-		vmlinux_link .tmp_kallsyms2.o .tmp_vmlinux3
+		vmlinux_link ".tmp_kallsyms2.o ${btf_vmlinux_bin_o}" .tmp_vmlinux3
 
 		kallsyms .tmp_vmlinux3 .tmp_kallsyms3.o
 	fi
 fi
 
 info LD vmlinux
-vmlinux_link "${kallsymso}" vmlinux
+vmlinux_link "${kallsymso} ${btf_vmlinux_bin_o}" vmlinux
 
 if [ -n "${CONFIG_BUILDTIME_EXTABLE_SORT}" ]; then
 	info SORTEX vmlinux
