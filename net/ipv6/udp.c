@@ -450,9 +450,25 @@ try_again:
 						    inet6_iif(skb));
 		}
 		*addr_len = sizeof(*sin6);
-	}
+		BPF_CGROUP_RUN_PROG_UDP6_RECVMSG_LOCK(sk, msg->msg_name);
+	} else {
+		struct sockaddr_in6 sin6_buf = {
+			.sin6_family = AF_INET6,
+			.sin6_port = udp_hdr(skb)->source,
+		};
 
-	BPF_CGROUP_RUN_PROG_UDP6_RECVMSG_LOCK(sk, msg->msg_name);
+		if (is_udp4)
+			ipv6_addr_set_v4mapped(ip_hdr(skb)->saddr,
+					       &sin6_buf.sin6_addr);
+		else {
+			sin6_buf.sin6_addr = ipv6_hdr(skb)->saddr;
+			sin6_buf.sin6_scope_id =
+				ipv6_iface_scope_id(&sin6_buf.sin6_addr,
+						    inet6_iif(skb));
+		}
+		BPF_CGROUP_RUN_PROG_UDP6_RECVMSG_LOCK(sk,
+						      (struct sockaddr *)&sin6_buf);
+	}
 
 	if (np->rxopt.all)
 		ip6_datagram_recv_common_ctl(sk, msg, skb);
