@@ -889,9 +889,12 @@ static void tcp_verify_retransmit_hint(struct tcp_sock *tp, struct sk_buff *skb)
 static void tcp_skb_mark_lost(struct tcp_sock *tp, struct sk_buff *skb)
 {
 	if (!(TCP_SKB_CB(skb)->sacked & (TCPCB_LOST|TCPCB_SACKED_ACKED))) {
+		u32 pcount = tcp_skb_pcount(skb);
+
 		tcp_verify_retransmit_hint(tp, skb);
 
-		tp->lost_out += tcp_skb_pcount(skb);
+		tp->lost_out += pcount;
+		tp->lost += pcount;
 		TCP_SKB_CB(skb)->sacked |= TCPCB_LOST;
 	}
 }
@@ -901,7 +904,10 @@ void tcp_skb_mark_lost_uncond_verify(struct tcp_sock *tp, struct sk_buff *skb)
 	tcp_verify_retransmit_hint(tp, skb);
 
 	if (!(TCP_SKB_CB(skb)->sacked & (TCPCB_LOST|TCPCB_SACKED_ACKED))) {
-		tp->lost_out += tcp_skb_pcount(skb);
+		u32 pcount = tcp_skb_pcount(skb);
+
+		tp->lost_out += pcount;
+		tp->lost += pcount;
 		TCP_SKB_CB(skb)->sacked |= TCPCB_LOST;
 	}
 }
@@ -1931,6 +1937,7 @@ void tcp_enter_loss(struct sock *sk)
 			TCP_SKB_CB(skb)->sacked &= ~TCPCB_SACKED_ACKED;
 			TCP_SKB_CB(skb)->sacked |= TCPCB_LOST;
 			tp->lost_out += tcp_skb_pcount(skb);
+			tp->lost += tcp_skb_pcount(skb);
 			tp->retransmit_high = TCP_SKB_CB(skb)->end_seq;
 		}
 	}
@@ -3556,8 +3563,10 @@ static int tcp_ack(struct sock *sk, const struct sk_buff *skb, int flag)
 	struct inet_connection_sock *icsk = inet_csk(sk);
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct tcp_sacktag_state sack_state;
-	struct rate_sample rs = { .prior_delivered = 0 };
+	struct rate_sample rs = { .prior_delivered = 0, .rtt_us = -1L };
 	u32 prior_snd_una = tp->snd_una;
+	u32 prior_delivered = tp->delivered;
+	u32 prior_lost = tp->lost;
 	u32 ack_seq = TCP_SKB_CB(skb)->seq;
 	u32 ack = TCP_SKB_CB(skb)->ack_seq;
 	bool is_dupack = false;
@@ -3668,8 +3677,8 @@ static int tcp_ack(struct sock *sk, const struct sk_buff *skb, int flag)
 	if (tp->tlp_high_seq)
 		tcp_process_tlp_ack(sk, ack, flag);
 
-	tcp_rate_gen(sk, tp->delivered - rs.prior_delivered,
-		     0, flag & FLAG_SACK_RENEGING, &rs);
+	tcp_rate_gen(sk, tp->delivered - prior_delivered,
+		     tp->lost - prior_lost, flag & FLAG_SACK_RENEGING, &rs);
 
 	/* Advance cwnd if state allows */
 	if (icsk->icsk_ca_ops->cong_control) {
