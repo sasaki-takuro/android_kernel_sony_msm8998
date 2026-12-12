@@ -3629,6 +3629,7 @@ void cgroup_leave_frozen(bool always_leave)
 {
 	struct cgroup *cgrp;
 	unsigned long flags;
+	bool rearm = false;
 
 	spin_lock_irqsave(&css_set_lock, flags);
 	cgrp = task_css_set(current)->dfl_cgrp;
@@ -3639,12 +3640,18 @@ void cgroup_leave_frozen(bool always_leave)
 			cgroup_update_frozen(cgrp);
 		}
 	} else if (!(current->jobctl & JOBCTL_TRAP_FREEZE)) {
-		spin_lock(&current->sighand->siglock);
-		task_set_jobctl_pending(current, JOBCTL_TRAP_FREEZE);
-		set_tsk_thread_flag(current, TIF_SIGPENDING);
-		spin_unlock(&current->sighand->siglock);
+		rearm = true;
 	}
 	spin_unlock_irqrestore(&css_set_lock, flags);
+
+	if (rearm) {
+		spin_lock_irqsave(&current->sighand->siglock, flags);
+		if (!(current->jobctl & JOBCTL_TRAP_FREEZE)) {
+			task_set_jobctl_pending(current, JOBCTL_TRAP_FREEZE);
+			set_tsk_thread_flag(current, TIF_SIGPENDING);
+		}
+		spin_unlock_irqrestore(&current->sighand->siglock, flags);
+	}
 }
 
 static void cgroup_freeze_tasks(struct cgroup *cgrp, bool freeze)
