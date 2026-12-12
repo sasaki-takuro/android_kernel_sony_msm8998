@@ -3466,14 +3466,30 @@ static bool sock_addr_is_valid_access(int off, int size,
 	case offsetof(struct bpf_sock_addr, user_ip4):
 	case offsetof(struct bpf_sock_addr, user_port):
 	case offsetof(struct bpf_sock_addr, msg_src_ip4):
-		if (size != sizeof(__u32))
+		if (type == BPF_READ) {
+			if (size != sizeof(__u8) && size != sizeof(__u16) &&
+			    size != sizeof(__u32))
+				return false;
+		} else if (size != sizeof(__u32)) {
 			return false;
+		}
 		break;
 	case offsetof(struct bpf_sock_addr, user_ip6[0]) ...
 	     offsetof(struct bpf_sock_addr, user_ip6[3]):
 	case offsetof(struct bpf_sock_addr, msg_src_ip6[0]) ...
 	     offsetof(struct bpf_sock_addr, msg_src_ip6[3]):
-		if (size != sizeof(__u32) && size != sizeof(__u64))
+		if (type == BPF_READ) {
+			if (size != sizeof(__u8) && size != sizeof(__u16) &&
+			    size != sizeof(__u32) && size != sizeof(__u64))
+				return false;
+		} else if (size != sizeof(__u32) && size != sizeof(__u64)) {
+			return false;
+		}
+		if (size == sizeof(__u64) &&
+		    off != offsetof(struct bpf_sock_addr, user_ip6[0]) &&
+		    off != offsetof(struct bpf_sock_addr, user_ip6[2]) &&
+		    off != offsetof(struct bpf_sock_addr, msg_src_ip6[0]) &&
+		    off != offsetof(struct bpf_sock_addr, msg_src_ip6[2]))
 			return false;
 		break;
 	default:
@@ -3512,7 +3528,7 @@ static u32 sock_addr_convert_ctx_access(enum bpf_access_type type, int dst_reg,
 			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, uaddr),
 					      dst_reg, src_reg,
 					      offsetof(struct bpf_sock_addr_kern, uaddr));
-			*insn++ = BPF_LDX_MEM(BPF_W, dst_reg, dst_reg, off);
+			*insn++ = BPF_LDX_MEM(size, dst_reg, dst_reg, off);
 		}
 		break;
 
@@ -3546,7 +3562,8 @@ static u32 sock_addr_convert_ctx_access(enum bpf_access_type type, int dst_reg,
 			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, uaddr),
 					      dst_reg, src_reg,
 					      offsetof(struct bpf_sock_addr_kern, uaddr));
-			*insn++ = BPF_LDX_MEM(BPF_H, dst_reg, dst_reg, off);
+			*insn++ = BPF_LDX_MEM(size == BPF_B ? BPF_B : BPF_H,
+					      dst_reg, dst_reg, off);
 		}
 		break;
 
@@ -3595,7 +3612,7 @@ static u32 sock_addr_convert_ctx_access(enum bpf_access_type type, int dst_reg,
 			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sock_addr_kern, t_ctx),
 					      dst_reg, src_reg,
 					      offsetof(struct bpf_sock_addr_kern, t_ctx));
-			*insn++ = BPF_LDX_MEM(BPF_W, dst_reg, dst_reg,
+			*insn++ = BPF_LDX_MEM(size, dst_reg, dst_reg,
 					      offsetof(struct in_addr, s_addr));
 		}
 		break;

@@ -48,6 +48,8 @@ static int bpf_obj_name_cpy(char *dst, const char *src)
 			return -EINVAL;
 		*dst++ = *src++;
 	}
+	if (src == end)
+		return -EINVAL;
 	return 0;
 }
 
@@ -1076,9 +1078,11 @@ static int bpf_prog_load(union bpf_attr *attr)
 		goto free_used_maps;
 
 	err = bpf_prog_new_fd(prog);
-	if (err < 0)
+	if (err < 0) {
 		/* failed to allocate fd */
+		bpf_prog_free_id(prog);
 		goto free_used_maps;
+	}
 
 	return err;
 
