@@ -414,6 +414,11 @@
 		VMLINUX_SYMBOL(__start___modver) = .;			\
 		*(__modver)						\
 		VMLINUX_SYMBOL(__stop___modver) = .;			\
+	}								\
+	.BTF : AT(ADDR(.BTF) - LOAD_OFFSET) {				\
+		VMLINUX_SYMBOL(__start_BTF) = .;			\
+		*(.BTF)							\
+		VMLINUX_SYMBOL(__stop_BTF) = .;				\
 		. = ALIGN((align));					\
 		VMLINUX_SYMBOL(__end_rodata) = .;			\
 	}								\
