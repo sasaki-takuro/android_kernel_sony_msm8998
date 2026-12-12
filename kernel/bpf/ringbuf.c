@@ -12,7 +12,7 @@
 #include <linux/log2.h>
 #include <asm/barrier.h>
 
-#define RINGBUF_CREATE_FLAG_MASK (BPF_F_NUMA_NODE)
+#define RINGBUF_CREATE_FLAG_MASK (BPF_F_NUMA_NODE | BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG)
 
 /* non-UAPI internal defines */
 #define RINGBUF_MAX_RECORD_SZ (UINT_MAX / 4)

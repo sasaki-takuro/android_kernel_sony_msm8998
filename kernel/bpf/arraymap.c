@@ -17,7 +17,7 @@
 #include <linux/perf_event.h>
 
 #define ARRAY_CREATE_FLAG_MASK \
-	(BPF_F_RDONLY | BPF_F_WRONLY)
+	(BPF_F_RDONLY | BPF_F_WRONLY | BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG)
 
 static void bpf_array_free_percpu(struct bpf_array *array)
 {

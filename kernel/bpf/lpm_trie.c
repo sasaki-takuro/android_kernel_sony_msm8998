@@ -424,7 +424,8 @@ out:
 #define LPM_VAL_SIZE_MIN	1
 
 #define LPM_CREATE_FLAG_MASK	(BPF_F_NO_PREALLOC | BPF_F_RDONLY | \
-				 BPF_F_WRONLY)
+				 BPF_F_WRONLY | BPF_F_RDONLY_PROG | \
+				 BPF_F_WRONLY_PROG)
 
 static struct bpf_map *trie_alloc(union bpf_attr *attr)
 {
