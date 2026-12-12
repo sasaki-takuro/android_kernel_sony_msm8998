@@ -148,6 +148,9 @@ struct bpf_call_arg_meta {
 	bool pkt_access;
 	int regno;
 	int access_size;
+	u64 msize_max_value;
+	bool msize_smax_value_neg;
+	u32 release_regno;
 };
 
 /* verbose verifier prints what it's seeing
@@ -188,6 +191,8 @@ static const char * const reg_type_str[] = {
 	[CONST_IMM]		= "imm",
 	[PTR_TO_PACKET]		= "pkt",
 	[PTR_TO_PACKET_END]	= "pkt_end",
+	[PTR_TO_MEM]		= "mem",
+	[PTR_TO_MEM_OR_NULL]	= "mem_or_null",
 };
 
 static void print_verifier_state(struct bpf_verifier_state *state)
@@ -216,6 +221,8 @@ static void print_verifier_state(struct bpf_verifier_state *state)
 				reg->map_ptr->key_size,
 				reg->map_ptr->value_size,
 				reg->id);
+		else if (t == PTR_TO_MEM || t == PTR_TO_MEM_OR_NULL)
+			verbose("(id=%d,size=%u)", reg->id, reg->mem_size);
 		if (reg->min_value != BPF_REGISTER_MIN_RANGE)
 			verbose(",min_value=%lld",
 				(long long)reg->min_value);
@@ -525,6 +532,8 @@ static bool is_spillable_regtype(enum bpf_reg_type type)
 	switch (type) {
 	case PTR_TO_MAP_VALUE:
 	case PTR_TO_MAP_VALUE_OR_NULL:
+	case PTR_TO_MEM:
+	case PTR_TO_MEM_OR_NULL:
 	case PTR_TO_STACK:
 	case PTR_TO_CTX:
 	case PTR_TO_PACKET:
@@ -910,6 +919,19 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		} else {
 			err = check_stack_read(state, off, size, value_regno);
 		}
+	} else if (reg->type == PTR_TO_MEM) {
+		if (t == BPF_WRITE && value_regno >= 0 &&
+		    is_pointer_value(env, value_regno)) {
+			verbose("R%d leaks addr into mem\n", value_regno);
+			return -EACCES;
+		}
+		if (off < 0 || off + size > reg->mem_size) {
+			verbose("invalid access to memory, mem_size=%u off=%d size=%d\n",
+				reg->mem_size, off, size);
+			return -EACCES;
+		}
+		if (t == BPF_READ && value_regno >= 0)
+			mark_reg_unknown_value(state->regs, value_regno);
 	} else if (state->regs[regno].type == PTR_TO_PACKET) {
 		if (t == BPF_WRITE && !may_access_direct_pkt_data(env, NULL)) {
 			verbose("cannot write into packet\n");
@@ -1066,10 +1088,24 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 		if (type != PTR_TO_PACKET && type != expected_type)
 			goto err_type;
 	} else if (arg_type == ARG_CONST_STACK_SIZE ||
-		   arg_type == ARG_CONST_STACK_SIZE_OR_ZERO) {
+		   arg_type == ARG_CONST_STACK_SIZE_OR_ZERO ||
+		   arg_type == ARG_CONST_ALLOC_SIZE_OR_ZERO) {
 		expected_type = CONST_IMM;
 		if (type != expected_type)
 			goto err_type;
+	} else if (arg_type == ARG_PTR_TO_ALLOC_MEM) {
+		expected_type = PTR_TO_MEM;
+		if (type != expected_type)
+			goto err_type;
+		if (!reg->id) {
+			verbose("R%d is not an allocated memory pointer\n", regno);
+			return -EACCES;
+		}
+		if (meta->release_regno) {
+			verbose("verifier internal error: more than one release argument\n");
+			return -EFAULT;
+		}
+		meta->release_regno = regno;
 	} else if (arg_type == ARG_CONST_MAP_PTR) {
 		expected_type = CONST_PTR_TO_MAP;
 		if (type != expected_type)
@@ -1078,7 +1114,8 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 		expected_type = PTR_TO_CTX;
 		if (type != expected_type)
 			goto err_type;
-	} else if (arg_type == ARG_PTR_TO_STACK ||
+	} else if (arg_type == ARG_PTR_TO_MEM ||
+		   arg_type == ARG_PTR_TO_STACK ||
 		   arg_type == ARG_PTR_TO_RAW_STACK) {
 		expected_type = PTR_TO_STACK;
 		/* One exception here. In case function allows for NULL to be
@@ -1087,9 +1124,11 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 		 */
 		if (type == CONST_IMM && reg->imm == 0)
 			/* final test in check_stack_boundary() */;
-		else if (arg_type == ARG_PTR_TO_STACK &&
+		else if ((arg_type == ARG_PTR_TO_STACK ||
+			  arg_type == ARG_PTR_TO_MEM) &&
 			 (type == PTR_TO_MAP_VALUE ||
-			  type == PTR_TO_MAP_VALUE_ADJ))
+			  type == PTR_TO_MAP_VALUE_ADJ ||
+			  type == PTR_TO_MEM))
 			/* final test in check_map_arg_boundary() */;
 		else if (type != PTR_TO_PACKET && type != expected_type)
 			goto err_type;
@@ -1158,9 +1197,24 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 			 regs[regno - 1].type == PTR_TO_MAP_VALUE_ADJ)
 			err = check_map_arg_boundary(env, regno - 1, reg->imm,
 						     zero_size_allowed);
-		else
+		else if (regs[regno - 1].type == PTR_TO_MEM) {
+			if (reg->imm < 0 || (reg->imm == 0 && !zero_size_allowed) ||
+			    reg->imm > regs[regno - 1].mem_size) {
+				verbose("R%d invalid mem access size=%lld mem_size=%u\n",
+					regno - 1, reg->imm, regs[regno - 1].mem_size);
+				err = -EACCES;
+			}
+		} else
 			err = check_stack_boundary(env, regno - 1, reg->imm,
 						   zero_size_allowed, meta);
+	} else if (arg_type == ARG_CONST_ALLOC_SIZE_OR_ZERO) {
+		if (reg->imm < 0) {
+			verbose("R%d min value is negative, either use unsigned or 'var &= const'\n",
+				regno);
+			return -EACCES;
+		}
+		meta->msize_max_value = reg->max_value;
+		meta->msize_smax_value_neg = reg->min_value < 0;
 	}
 
 	return err;
@@ -1195,6 +1249,12 @@ static int check_map_func_compatibility(struct bpf_map *map, int func_id)
 		    func_id != BPF_FUNC_current_task_under_cgroup)
 			goto error;
 		break;
+	case BPF_MAP_TYPE_RINGBUF:
+		if (func_id != BPF_FUNC_ringbuf_output &&
+		    func_id != BPF_FUNC_ringbuf_reserve &&
+		    func_id != BPF_FUNC_ringbuf_query)
+			goto error;
+		break;
 	default:
 		break;
 	}
@@ -1203,6 +1263,12 @@ static int check_map_func_compatibility(struct bpf_map *map, int func_id)
 	switch (func_id) {
 	case BPF_FUNC_tail_call:
 		if (map->map_type != BPF_MAP_TYPE_PROG_ARRAY)
+			goto error;
+		break;
+	case BPF_FUNC_ringbuf_output:
+	case BPF_FUNC_ringbuf_reserve:
+	case BPF_FUNC_ringbuf_query:
+		if (map->map_type != BPF_MAP_TYPE_RINGBUF)
 			goto error;
 		break;
 	case BPF_FUNC_perf_event_read:
@@ -1348,6 +1414,30 @@ static int check_call(struct bpf_verifier_env *env, int func_id, int insn_idx)
 			return err;
 	}
 
+	if (meta.release_regno) {
+		u32 rel_id = regs[meta.release_regno].id;
+		int j;
+
+		for (j = 0; j < MAX_BPF_REG; j++) {
+			if (regs[j].type == PTR_TO_MEM && regs[j].id == rel_id) {
+				regs[j].type = NOT_INIT;
+				regs[j].id = 0;
+				regs[j].mem_size = 0;
+			}
+		}
+		for (j = 0; j < MAX_BPF_STACK; j += BPF_REG_SIZE) {
+			if (env->cur_state.stack_slot_type[j] == STACK_SPILL) {
+				struct bpf_reg_state *sreg =
+					&env->cur_state.spilled_regs[j / BPF_REG_SIZE];
+				if (sreg->type == PTR_TO_MEM && sreg->id == rel_id) {
+					sreg->type = NOT_INIT;
+					sreg->id = 0;
+					sreg->mem_size = 0;
+				}
+			}
+		}
+	}
+
 	/* reset caller saved regs */
 	for (i = 0; i < CALLER_SAVED_REGS; i++) {
 		reg = regs + caller_saved[i];
@@ -1372,6 +1462,16 @@ static int check_call(struct bpf_verifier_env *env, int func_id, int insn_idx)
 			return -EINVAL;
 		}
 		regs[BPF_REG_0].map_ptr = meta.map_ptr;
+		regs[BPF_REG_0].id = ++env->id_gen;
+	} else if (fn->ret_type == RET_PTR_TO_ALLOC_MEM_OR_NULL) {
+		if (meta.msize_smax_value_neg) {
+			verbose("R%d min value is negative, either use unsigned or 'var &= const'\n",
+				BPF_REG_2);
+			return -EACCES;
+		}
+		regs[BPF_REG_0].type = PTR_TO_MEM_OR_NULL;
+		regs[BPF_REG_0].max_value = regs[BPF_REG_0].min_value = 0;
+		regs[BPF_REG_0].mem_size = meta.msize_max_value;
 		regs[BPF_REG_0].id = ++env->id_gen;
 	} else {
 		verbose("unknown return type %d of func %d\n",
@@ -2246,13 +2346,13 @@ static void mark_map_reg(struct bpf_reg_state *regs, u32 regno, u32 id,
 {
 	struct bpf_reg_state *reg = &regs[regno];
 
-	if (reg->type == PTR_TO_MAP_VALUE_OR_NULL && reg->id == id) {
+	if ((reg->type == PTR_TO_MAP_VALUE_OR_NULL ||
+	     reg->type == PTR_TO_MEM_OR_NULL) && reg->id == id) {
+		bool keep_id = (reg->type == PTR_TO_MEM_OR_NULL &&
+				type == PTR_TO_MEM);
 		reg->type = type;
-		/* We don't need id from this point onwards anymore, thus we
-		 * should better reset it, so that state pruning has chances
-		 * to take effect.
-		 */
-		reg->id = 0;
+		if (!keep_id)
+			reg->id = 0;
 		if (type == UNKNOWN_VALUE)
 			__mark_reg_unknown_value(regs, regno);
 	}
@@ -2361,17 +2461,18 @@ static int check_cond_jmp_op(struct bpf_verifier_env *env,
 					dst_reg, insn->imm, opcode);
 	}
 
-	/* detect if R == 0 where R is returned from bpf_map_lookup_elem() */
+	/* detect if R == 0 where R is returned from bpf_map_lookup_elem() or bpf_ringbuf_reserve() */
 	if (BPF_SRC(insn->code) == BPF_K &&
 	    insn->imm == 0 && (opcode == BPF_JEQ || opcode == BPF_JNE) &&
-	    dst_reg->type == PTR_TO_MAP_VALUE_OR_NULL) {
-		/* Mark all identical map registers in each branch as either
-		 * safe or unknown depending R == 0 or R != 0 conditional.
-		 */
+	    (dst_reg->type == PTR_TO_MAP_VALUE_OR_NULL ||
+	     dst_reg->type == PTR_TO_MEM_OR_NULL)) {
+		enum bpf_reg_type non_null_type =
+			dst_reg->type == PTR_TO_MAP_VALUE_OR_NULL ?
+			PTR_TO_MAP_VALUE : PTR_TO_MEM;
 		mark_map_regs(this_branch, insn->dst_reg,
-			      opcode == BPF_JEQ ? PTR_TO_MAP_VALUE : UNKNOWN_VALUE);
+			      opcode == BPF_JEQ ? non_null_type : UNKNOWN_VALUE);
 		mark_map_regs(other_branch, insn->dst_reg,
-			      opcode == BPF_JEQ ? UNKNOWN_VALUE : PTR_TO_MAP_VALUE);
+			      opcode == BPF_JEQ ? UNKNOWN_VALUE : non_null_type);
 	} else if (BPF_SRC(insn->code) == BPF_X && opcode == BPF_JGT &&
 		   dst_reg->type == PTR_TO_PACKET &&
 		   regs[insn->src_reg].type == PTR_TO_PACKET_END) {
@@ -2831,6 +2932,11 @@ static bool states_equal(struct bpf_verifier_env *env,
 		    rold->map_ptr == rcur->map_ptr)
 			continue;
 
+		if (rold->type == PTR_TO_MEM_OR_NULL &&
+		    rcur->type == PTR_TO_MEM_OR_NULL &&
+		    rold->mem_size == rcur->mem_size)
+			continue;
+
 		if (rold->type == PTR_TO_PACKET && rcur->type == PTR_TO_PACKET &&
 		    compare_ptrs_to_packet(rold, rcur))
 			continue;
@@ -3161,6 +3267,26 @@ static int do_check(struct bpf_verifier_env *env)
 				if (is_pointer_value(env, BPF_REG_0)) {
 					verbose("R0 leaks addr as return value\n");
 					return -EACCES;
+				}
+
+				{
+					int r;
+
+					for (r = 0; r < MAX_BPF_REG; r++) {
+						if (regs[r].type == PTR_TO_MEM && regs[r].id) {
+							verbose("Unreleased reference id=%d\n", regs[r].id);
+							return -EINVAL;
+						}
+					}
+					for (r = 0; r < MAX_BPF_STACK; r += BPF_REG_SIZE) {
+						if (env->cur_state.stack_slot_type[r] == STACK_SPILL &&
+						    env->cur_state.spilled_regs[r / BPF_REG_SIZE].type == PTR_TO_MEM &&
+						    env->cur_state.spilled_regs[r / BPF_REG_SIZE].id) {
+							verbose("Unreleased reference id=%d\n",
+								env->cur_state.spilled_regs[r / BPF_REG_SIZE].id);
+							return -EINVAL;
+						}
+					}
 				}
 
 process_bpf_exit:
