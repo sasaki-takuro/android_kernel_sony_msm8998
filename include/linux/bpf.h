@@ -51,7 +51,8 @@ struct bpf_map {
 	u32 map_flags;
 	u32 pages;
 	bool unpriv_array;
-	/* 7 bytes hole */
+	bool frozen;
+	/* 6 bytes hole */
 
 	/* 2nd cacheline with misc members to avoid false sharing
 	 * particularly with refcounting.
