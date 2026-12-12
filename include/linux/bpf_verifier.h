@@ -28,6 +28,9 @@ struct bpf_reg_state {
 			u16 range;
 		};
 
+		/* valid when type == PTR_TO_MEM* */
+		u32 mem_size;
+
 		/* valid when type == CONST_PTR_TO_MAP | PTR_TO_MAP_VALUE |
 		 *   PTR_TO_MAP_VALUE_OR_NULL
 		 */
