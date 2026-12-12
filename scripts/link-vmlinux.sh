@@ -193,11 +193,9 @@ gen_btf()
 		return 1
 	fi
 
-	info BTF ${2}
+	info BTF vmlinux.btf
 	${pahole_bin} -J ${1}
-	${OBJCOPY} -O binary --only-section=.BTF ${1} .btf.vmlinux.bin
-	printf '.section .BTF,"a",%%progbits\n.incbin ".btf.vmlinux.bin"\n' | \
-		${CC} ${KBUILD_AFLAGS} ${KBUILD_AFLAGS_KERNEL} -c -x assembler - -o ${2}
+	${OBJCOPY} -O binary --only-section=.BTF ${1} vmlinux.btf
 }
 
 # Delete output files in case of error
@@ -208,7 +206,7 @@ cleanup()
 	rm -f .tmp_kallsyms*
 	rm -f .tmp_version
 	rm -f .tmp_vmlinux*
-	rm -f .btf.vmlinux.bin .btf.vmlinux.bin.o
+	rm -f vmlinux.btf .btf.vmlinux.bin .btf.vmlinux.bin.o
 	rm -f built-in.o
 	rm -f System.map
 	rm -f vmlinux
@@ -305,8 +303,7 @@ if [ -n "${CONFIG_KALLSYMS}" ]; then
 	# step 1
 	vmlinux_link "" .tmp_vmlinux1
 	if [ -n "${CONFIG_DEBUG_INFO_BTF}" ]; then
-		gen_btf .tmp_vmlinux1 .btf.vmlinux.bin.o
-		btf_vmlinux_bin_o=.btf.vmlinux.bin.o
+		gen_btf .tmp_vmlinux1
 	fi
 	kallsyms .tmp_vmlinux1 .tmp_kallsyms1.o
 
