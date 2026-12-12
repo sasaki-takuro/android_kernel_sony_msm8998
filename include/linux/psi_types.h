@@ -74,6 +74,7 @@ struct psi_trigger {
 
 struct psi_group {
 	struct psi_group_cpu __percpu *pcpu;
+	struct mutex avgs_lock;
 	u64 avg_total[NR_PSI_STATES - 1];
 	u64 avg_last_update;
 	u64 avg_next_update;

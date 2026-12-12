@@ -111,6 +111,7 @@ static void group_init(struct psi_group *group)
 
 	for_each_possible_cpu(cpu)
 		seqcount_init(&per_cpu_ptr(group->pcpu, cpu)->seq);
+	mutex_init(&group->avgs_lock);
 	group->avg_last_update = sched_clock();
 	group->avg_next_update = group->avg_last_update + psi_period;
 	INIT_DELAYED_WORK(&group->avgs_work, psi_avgs_work);
@@ -288,6 +289,8 @@ static void psi_avgs_work(struct work_struct *work)
 	dwork = to_delayed_work(work);
 	group = container_of(dwork, struct psi_group, avgs_work);
 
+	mutex_lock(&group->avgs_lock);
+
 	now = sched_clock();
 
 	collect_percpu_times(group, PSI_AVGS, &changed_states);
@@ -295,6 +298,8 @@ static void psi_avgs_work(struct work_struct *work)
 
 	if (now >= group->avg_next_update)
 		group->avg_next_update = update_averages(group, now);
+
+	mutex_unlock(&group->avgs_lock);
 
 	if (nonidle) {
 		schedule_delayed_work(dwork, nsecs_to_jiffies(
@@ -642,8 +647,6 @@ void psi_task_switch(struct task_struct *prev, struct task_struct *next,
 	void *iter = NULL;
 
 	if (next->pid) {
-		bool wake_clock = true;
-
 		if ((next->psi_flags & TSK_ONCPU) && !psi_bug) {
 			printk_deferred(KERN_ERR "psi: inconsistent task state! task=%d:%s cpu=%d psi_flags=%x\n",
 					next->pid, next->comm, cpu,
@@ -654,8 +657,8 @@ void psi_task_switch(struct task_struct *prev, struct task_struct *next,
 		next->psi_flags |= TSK_ONCPU;
 
 		while ((group = iterate_groups(next, &iter))) {
-			if (next->psi_flags & group->poll_states)
-				wake_clock = false;
+			bool wake_clock = !(next->psi_flags & group->poll_states);
+
 			psi_group_change(group, cpu, 0, TSK_ONCPU, wake_clock);
 		}
 	}
@@ -804,6 +807,8 @@ int psi_show(struct seq_file *m, struct psi_group *group, enum psi_res res)
 	if (res == PSI_CPU)
 		only_full = true;
 
+	mutex_lock(&group->avgs_lock);
+
 	now = sched_clock();
 
 	collect_percpu_times(group, PSI_AVGS, NULL);
@@ -827,6 +832,8 @@ int psi_show(struct seq_file *m, struct psi_group *group, enum psi_res res)
 			   LOAD_INT(avg[2]), LOAD_FRAC(avg[2]),
 			   total);
 	}
+
+	mutex_unlock(&group->avgs_lock);
 
 	return 0;
 }
@@ -866,15 +873,17 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group,
 	t->state = state;
 	t->threshold = threshold_us * NSEC_PER_USEC;
 	t->win_size = win_size_us * NSEC_PER_USEC;
-	t->win_start = sched_clock();
-	t->win_time = group->total[PSI_POLL][state];
-	t->last_event_time = t->win_start - t->win_size;
 	t->event = 0;
 	t->pending_event = false;
 	init_waitqueue_head(&t->event_wait);
 	kref_init(&t->refcount);
 
 	mutex_lock(&group->trigger_lock);
+
+	collect_percpu_times(group, PSI_POLL, NULL);
+	t->win_start = sched_clock();
+	t->win_time = group->total[PSI_POLL][state];
+	t->last_event_time = t->win_start - t->win_size;
 
 	if (!rcu_access_pointer(group->poll_task)) {
 		struct task_struct *task;
