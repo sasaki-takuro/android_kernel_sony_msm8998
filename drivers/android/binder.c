@@ -4930,49 +4930,54 @@ static bool binder_txns_pending_ilocked(struct binder_proc *proc)
 	return false;
 }
 
+static void binder_unfreeze_proc(struct binder_proc *target_proc)
+{
+	struct rb_node *n;
+	struct binder_node *last_node = NULL;
+
+	binder_inner_proc_lock(target_proc);
+	target_proc->sync_recv = false;
+	target_proc->async_recv = false;
+	target_proc->is_frozen = false;
+
+	for (n = rb_first(&target_proc->nodes); n != NULL; n = rb_next(n)) {
+		struct binder_node *node = rb_entry(n, struct binder_node, rb_node);
+		struct binder_work *w;
+
+		if (node->has_async_transaction || list_empty(&node->async_todo))
+			continue;
+
+		binder_inc_node_tmpref_ilocked(node);
+		binder_inner_proc_unlock(target_proc);
+		if (last_node)
+			binder_put_node(last_node);
+		binder_node_inner_lock(node);
+		if (node->proc == target_proc &&
+		    !node->has_async_transaction &&
+		    !list_empty(&node->async_todo)) {
+			w = binder_dequeue_work_head_ilocked(&node->async_todo);
+			if (w) {
+				node->has_async_transaction = true;
+				binder_enqueue_work_ilocked(w, &target_proc->todo);
+			}
+		}
+		binder_node_inner_unlock(node);
+		last_node = node;
+		binder_inner_proc_lock(target_proc);
+	}
+	binder_wakeup_proc_ilocked(target_proc);
+	binder_inner_proc_unlock(target_proc);
+	if (last_node)
+		binder_put_node(last_node);
+}
+
 static int binder_ioctl_freeze(struct binder_freeze_info *info,
 			       struct binder_proc *target_proc)
 {
 	int ret = 0;
 
 	if (!info->enable) {
-		struct rb_node *n;
-		struct binder_node *last_node = NULL;
-
-		binder_inner_proc_lock(target_proc);
-		target_proc->sync_recv = false;
-		target_proc->async_recv = false;
-		target_proc->is_frozen = false;
-
-		for (n = rb_first(&target_proc->nodes); n != NULL; n = rb_next(n)) {
-			struct binder_node *node = rb_entry(n, struct binder_node, rb_node);
-			struct binder_work *w;
-
-			if (node->has_async_transaction || list_empty(&node->async_todo))
-				continue;
-
-			binder_inc_node_tmpref_ilocked(node);
-			binder_inner_proc_unlock(target_proc);
-			if (last_node)
-				binder_put_node(last_node);
-			binder_node_inner_lock(node);
-			if (node->proc == target_proc &&
-			    !node->has_async_transaction &&
-			    !list_empty(&node->async_todo)) {
-				w = binder_dequeue_work_head_ilocked(&node->async_todo);
-				if (w) {
-					node->has_async_transaction = true;
-					binder_enqueue_work_ilocked(w, &target_proc->todo);
-				}
-			}
-			binder_node_inner_unlock(node);
-			last_node = node;
-			binder_inner_proc_lock(target_proc);
-		}
-		binder_wakeup_proc_ilocked(target_proc);
-		binder_inner_proc_unlock(target_proc);
-		if (last_node)
-			binder_put_node(last_node);
+		binder_unfreeze_proc(target_proc);
 		return 0;
 	}
 
@@ -5005,12 +5010,8 @@ static int binder_ioctl_freeze(struct binder_freeze_info *info,
 		binder_inner_proc_unlock(target_proc);
 	}
 
-	if (ret) {
-		binder_inner_proc_lock(target_proc);
-		target_proc->is_frozen = false;
-		binder_wakeup_proc_ilocked(target_proc);
-		binder_inner_proc_unlock(target_proc);
-	}
+	if (ret)
+		binder_unfreeze_proc(target_proc);
 
 	return ret;
 }
@@ -5196,10 +5197,17 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		mutex_unlock(&binder_procs_lock);
 
 		for (i = 0; i < target_procs_count; i++) {
-			if (ret >= 0)
-				ret = binder_ioctl_freeze(&info, target_procs[i]);
-			binder_proc_dec_tmpref(target_procs[i]);
+			ret = binder_ioctl_freeze(&info, target_procs[i]);
+			if (ret < 0) {
+				int j;
+
+				for (j = 0; j < i; j++)
+					binder_unfreeze_proc(target_procs[j]);
+				break;
+			}
 		}
+		for (i = 0; i < target_procs_count; i++)
+			binder_proc_dec_tmpref(target_procs[i]);
 		kfree(target_procs);
 		if (ret < 0)
 			goto err;
