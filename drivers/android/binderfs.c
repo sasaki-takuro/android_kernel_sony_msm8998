@@ -362,6 +362,8 @@ static int binderfs_binder_ctl_create(struct super_block *sb)
 	struct binderfs_info *info = sb->s_fs_info;
 	struct qstr name = QSTR_INIT("binder-control", 14);
 
+	name.hash = full_name_hash(name.name, name.len);
+
 	inode = new_inode(sb);
 	if (!inode)
 		return -ENOMEM;
