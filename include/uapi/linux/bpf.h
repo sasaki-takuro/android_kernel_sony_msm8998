@@ -690,6 +690,8 @@ enum bpf_func_id {
 	 */
 	BPF_FUNC_skb_load_bytes_relative,
 
+	BPF_FUNC_ktime_get_boot_ns = 125,
+
 	BPF_FUNC_ringbuf_output = 130,
 	BPF_FUNC_ringbuf_reserve,
 	BPF_FUNC_ringbuf_submit,
