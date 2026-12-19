@@ -197,7 +197,7 @@ static rx_handler_result_t rmnet_bridge_handler(struct sk_buff *skb,
 #ifdef NET_SKBUFF_DATA_USES_OFFSET
 static void rmnet_reset_mac_header(struct sk_buff *skb)
 {
-	skb->mac_header = 0;
+	skb->mac_header = skb->network_header;
 	skb->mac_len = 0;
 }
 #else
