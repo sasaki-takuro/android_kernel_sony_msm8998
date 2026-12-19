@@ -14,6 +14,7 @@
 #include <linux/jhash.h>
 #include <linux/filter.h>
 #include <linux/rculist_nulls.h>
+#include <linux/list.h>
 #include "percpu_freelist.h"
 #define HTAB_CREATE_FLAG_MASK						\
 	(BPF_F_NO_PREALLOC | BPF_F_RDONLY | BPF_F_WRONLY | \
@@ -22,6 +23,11 @@
 struct bucket {
 	struct hlist_nulls_head head;
 	raw_spinlock_t lock;
+};
+
+struct htab_lru_node {
+	struct list_head list;
+	u8 ref;
 };
 
 struct bpf_htab {
@@ -33,6 +39,11 @@ struct bpf_htab {
 	atomic_t count;	/* number of elements in this hashtable */
 	u32 n_buckets;	/* number of hash buckets */
 	u32 elem_size;	/* size of each element in bytes */
+	struct list_head lru_list;
+	struct list_head lru_free_list;
+	raw_spinlock_t lru_lock;
+	u32 lru_node_off;
+	u32 lru_count;
 };
 
 enum extra_elem_state {
@@ -75,6 +86,18 @@ static inline void __percpu *htab_elem_get_ptr(struct htab_elem *l, u32 key_size
 static struct htab_elem *get_htab_elem(struct bpf_htab *htab, int i)
 {
 	return (struct htab_elem *) (htab->elems + i * htab->elem_size);
+}
+
+static inline struct htab_lru_node *htab_lru_node_get(const struct bpf_htab *htab,
+						      struct htab_elem *l)
+{
+	return (struct htab_lru_node *)((char *)l + htab->lru_node_off);
+}
+
+static inline struct htab_elem *htab_lru_node_to_elem(const struct bpf_htab *htab,
+						      struct htab_lru_node *n)
+{
+	return (struct htab_elem *)((char *)n - htab->lru_node_off);
 }
 
 static void htab_free_elems(struct bpf_htab *htab)
@@ -134,6 +157,32 @@ free_elems:
 	return err;
 }
 
+static int prealloc_elems_lru(struct bpf_htab *htab)
+{
+	u64 total = (u64)htab->map.max_entries + 1;
+	u64 i;
+
+	INIT_LIST_HEAD(&htab->lru_list);
+	INIT_LIST_HEAD(&htab->lru_free_list);
+	raw_spin_lock_init(&htab->lru_lock);
+	htab->lru_count = 0;
+
+	htab->elems = bpf_map_area_alloc((size_t)htab->elem_size * total);
+	if (!htab->elems)
+		return -ENOMEM;
+
+	for (i = 0; i < total; i++) {
+		struct htab_elem *l = (struct htab_elem *)((char *)htab->elems +
+							   (size_t)i * htab->elem_size);
+		struct htab_lru_node *n = htab_lru_node_get(htab, l);
+
+		n->ref = 0;
+		list_add_tail(&n->list, &htab->lru_free_list);
+	}
+
+	return 0;
+}
+
 static int alloc_extra_elems(struct bpf_htab *htab)
 {
 	void __percpu *pptr;
@@ -155,6 +204,7 @@ static int alloc_extra_elems(struct bpf_htab *htab)
 static struct bpf_map *htab_map_alloc(union bpf_attr *attr)
 {
 	bool percpu = attr->map_type == BPF_MAP_TYPE_PERCPU_HASH;
+	bool lru = attr->map_type == BPF_MAP_TYPE_LRU_HASH;
 	struct bpf_htab *htab;
 	int err, i;
 	u64 cost;
@@ -166,6 +216,9 @@ static struct bpf_map *htab_map_alloc(union bpf_attr *attr)
 
 	if (attr->map_flags & ~HTAB_CREATE_FLAG_MASK)
 		/* reserved bits should not be used */
+		return ERR_PTR(-EINVAL);
+
+	if (lru && (attr->map_flags & BPF_F_NO_PREALLOC))
 		return ERR_PTR(-EINVAL);
 
 	htab = kzalloc(sizeof(*htab), GFP_USER);
@@ -198,7 +251,8 @@ static struct bpf_map *htab_map_alloc(union bpf_attr *attr)
 		goto free_htab;
 
 	if (htab->map.value_size >= (1 << (KMALLOC_SHIFT_MAX - 1)) -
-	    MAX_BPF_STACK - sizeof(struct htab_elem))
+	    MAX_BPF_STACK - sizeof(struct htab_elem) -
+	    (lru ? round_up(sizeof(struct htab_lru_node), 8) : 0))
 		/* if value_size is bigger, the user space won't be able to
 		 * access the elements via bpf syscall. This check also makes
 		 * sure that the elem_size doesn't overflow and it's
@@ -216,20 +270,29 @@ static struct bpf_map *htab_map_alloc(union bpf_attr *attr)
 		htab->elem_size += sizeof(void *);
 	else
 		htab->elem_size += round_up(htab->map.value_size, 8);
+	if (lru) {
+		htab->lru_node_off = htab->elem_size;
+		htab->elem_size += round_up(sizeof(struct htab_lru_node), 8);
+	}
 
 	/* prevent zero size kmalloc and check for u32 overflow */
 	if (htab->n_buckets == 0 ||
 	    htab->n_buckets > U32_MAX / sizeof(struct bucket))
 		goto free_htab;
 
-	cost = (u64) htab->n_buckets * sizeof(struct bucket) +
-	       (u64) htab->elem_size * htab->map.max_entries;
+	if (lru) {
+		cost = (u64) htab->n_buckets * sizeof(struct bucket) +
+		       (u64) htab->elem_size * ((u64) htab->map.max_entries + 1);
+	} else {
+		cost = (u64) htab->n_buckets * sizeof(struct bucket) +
+		       (u64) htab->elem_size * htab->map.max_entries;
 
-	if (percpu)
-		cost += (u64) round_up(htab->map.value_size, 8) *
-			num_possible_cpus() * htab->map.max_entries;
-	else
-	       cost += (u64) htab->elem_size * num_possible_cpus();
+		if (percpu)
+			cost += (u64) round_up(htab->map.value_size, 8) *
+				num_possible_cpus() * htab->map.max_entries;
+		else
+		       cost += (u64) htab->elem_size * num_possible_cpus();
+	}
 
 	if (cost >= U32_MAX - PAGE_SIZE)
 		/* make sure page count doesn't overflow */
@@ -253,16 +316,22 @@ static struct bpf_map *htab_map_alloc(union bpf_attr *attr)
 		raw_spin_lock_init(&htab->buckets[i].lock);
 	}
 
-	if (!percpu) {
-		err = alloc_extra_elems(htab);
+	if (lru) {
+		err = prealloc_elems_lru(htab);
 		if (err)
 			goto free_buckets;
-	}
+	} else {
+		if (!percpu) {
+			err = alloc_extra_elems(htab);
+			if (err)
+				goto free_buckets;
+		}
 
-	if (!(attr->map_flags & BPF_F_NO_PREALLOC)) {
-		err = prealloc_elems_and_freelist(htab);
-		if (err)
-			goto free_extra_elems;
+		if (!(attr->map_flags & BPF_F_NO_PREALLOC)) {
+			err = prealloc_elems_and_freelist(htab);
+			if (err)
+				goto free_extra_elems;
+		}
 	}
 
 	return &htab->map;
@@ -741,7 +810,9 @@ static void htab_map_free(struct bpf_map *map)
 	 * not have executed. Wait for them.
 	 */
 	rcu_barrier();
-	if (htab->map.map_flags & BPF_F_NO_PREALLOC) {
+	if (htab->map.map_type == BPF_MAP_TYPE_LRU_HASH) {
+		htab_free_elems(htab);
+	} else if (htab->map.map_flags & BPF_F_NO_PREALLOC) {
 		delete_all_elements(htab);
 	} else {
 		htab_free_elems(htab);
@@ -832,10 +903,195 @@ static struct bpf_map_type_list htab_percpu_type __read_mostly = {
 	.type = BPF_MAP_TYPE_PERCPU_HASH,
 };
 
+static void *htab_lru_map_lookup_elem(struct bpf_map *map, void *key)
+{
+	struct bpf_htab *htab = container_of(map, struct bpf_htab, map);
+	struct htab_elem *l = __htab_map_lookup_elem(map, key);
+
+	if (l) {
+		struct htab_lru_node *n = htab_lru_node_get(htab, l);
+
+		if (!READ_ONCE(n->ref))
+			WRITE_ONCE(n->ref, 1);
+		return l->key + round_up(map->key_size, 8);
+	}
+
+	return NULL;
+}
+
+static struct htab_elem *htab_lru_select_victim(struct bpf_htab *htab)
+{
+	struct htab_lru_node *n;
+	u32 i;
+
+	if (list_empty(&htab->lru_list))
+		return NULL;
+
+	for (i = 0; i < htab->map.max_entries; i++) {
+		n = list_first_entry(&htab->lru_list, struct htab_lru_node, list);
+		if (!READ_ONCE(n->ref))
+			return htab_lru_node_to_elem(htab, n);
+
+		WRITE_ONCE(n->ref, 0);
+		list_move_tail(&n->list, &htab->lru_list);
+	}
+
+	if (list_empty(&htab->lru_list))
+		return NULL;
+
+	n = list_first_entry(&htab->lru_list, struct htab_lru_node, list);
+	return htab_lru_node_to_elem(htab, n);
+}
+
+static int htab_lru_map_update_elem(struct bpf_map *map, void *key, void *value,
+				    u64 map_flags)
+{
+	struct bpf_htab *htab = container_of(map, struct bpf_htab, map);
+	struct htab_elem *l_new, *l_old;
+	struct htab_lru_node *n_new;
+	struct hlist_nulls_head *head;
+	unsigned long lru_flags;
+	struct bucket *b;
+	u32 key_size, hash;
+	int ret;
+
+	if (unlikely(map_flags > BPF_EXIST))
+		return -EINVAL;
+
+	WARN_ON_ONCE(!rcu_read_lock_held());
+
+	key_size = map->key_size;
+	hash = htab_map_hash(key, key_size);
+	b = __select_bucket(htab, hash);
+	head = &b->head;
+
+	raw_spin_lock_irqsave(&htab->lru_lock, lru_flags);
+	raw_spin_lock(&b->lock);
+
+	l_old = lookup_elem_raw(head, hash, key, key_size);
+
+	ret = check_flags(htab, l_old, map_flags);
+	if (ret)
+		goto err;
+
+	if (!l_old && htab->lru_count >= htab->map.max_entries) {
+		struct htab_elem *l_evict;
+		struct htab_lru_node *n_evict;
+		struct bucket *b_evict;
+
+		l_evict = htab_lru_select_victim(htab);
+		if (!l_evict) {
+			ret = -E2BIG;
+			goto err;
+		}
+
+		b_evict = __select_bucket(htab, l_evict->hash);
+		if (b_evict != b) {
+			raw_spin_unlock(&b->lock);
+			raw_spin_lock(&b_evict->lock);
+			hlist_nulls_del_rcu(&l_evict->hash_node);
+			raw_spin_unlock(&b_evict->lock);
+			raw_spin_lock(&b->lock);
+		} else {
+			hlist_nulls_del_rcu(&l_evict->hash_node);
+		}
+
+		n_evict = htab_lru_node_get(htab, l_evict);
+		n_evict->ref = 0;
+		list_move_tail(&n_evict->list, &htab->lru_free_list);
+		htab->lru_count--;
+	}
+
+	if (list_empty(&htab->lru_free_list)) {
+		ret = -E2BIG;
+		goto err;
+	}
+
+	n_new = list_first_entry(&htab->lru_free_list, struct htab_lru_node, list);
+	list_del(&n_new->list);
+	l_new = htab_lru_node_to_elem(htab, n_new);
+
+	memcpy(l_new->key, key, key_size);
+	memcpy(l_new->key + round_up(key_size, 8), value, map->value_size);
+	l_new->hash = hash;
+	n_new->ref = 0;
+
+	hlist_nulls_add_head_rcu(&l_new->hash_node, head);
+	list_add_tail(&n_new->list, &htab->lru_list);
+
+	if (l_old) {
+		struct htab_lru_node *n_old = htab_lru_node_get(htab, l_old);
+
+		hlist_nulls_del_rcu(&l_old->hash_node);
+		n_old->ref = 0;
+		list_move_tail(&n_old->list, &htab->lru_free_list);
+	} else {
+		htab->lru_count++;
+	}
+
+	ret = 0;
+err:
+	raw_spin_unlock(&b->lock);
+	raw_spin_unlock_irqrestore(&htab->lru_lock, lru_flags);
+	return ret;
+}
+
+static int htab_lru_map_delete_elem(struct bpf_map *map, void *key)
+{
+	struct bpf_htab *htab = container_of(map, struct bpf_htab, map);
+	struct hlist_nulls_head *head;
+	struct bucket *b;
+	struct htab_elem *l;
+	unsigned long lru_flags;
+	u32 hash, key_size;
+	int ret = -ENOENT;
+
+	WARN_ON_ONCE(!rcu_read_lock_held());
+
+	key_size = map->key_size;
+	hash = htab_map_hash(key, key_size);
+	b = __select_bucket(htab, hash);
+	head = &b->head;
+
+	raw_spin_lock_irqsave(&htab->lru_lock, lru_flags);
+	raw_spin_lock(&b->lock);
+
+	l = lookup_elem_raw(head, hash, key, key_size);
+
+	if (l) {
+		struct htab_lru_node *n = htab_lru_node_get(htab, l);
+
+		hlist_nulls_del_rcu(&l->hash_node);
+		n->ref = 0;
+		list_move_tail(&n->list, &htab->lru_free_list);
+		htab->lru_count--;
+		ret = 0;
+	}
+
+	raw_spin_unlock(&b->lock);
+	raw_spin_unlock_irqrestore(&htab->lru_lock, lru_flags);
+	return ret;
+}
+
+static const struct bpf_map_ops htab_lru_ops = {
+	.map_alloc = htab_map_alloc,
+	.map_free = htab_map_free,
+	.map_get_next_key = htab_map_get_next_key,
+	.map_lookup_elem = htab_lru_map_lookup_elem,
+	.map_update_elem = htab_lru_map_update_elem,
+	.map_delete_elem = htab_lru_map_delete_elem,
+};
+
+static struct bpf_map_type_list htab_lru_type __read_mostly = {
+	.ops = &htab_lru_ops,
+	.type = BPF_MAP_TYPE_LRU_HASH,
+};
+
 static int __init register_htab_map(void)
 {
 	bpf_register_map_type(&htab_type);
 	bpf_register_map_type(&htab_percpu_type);
+	bpf_register_map_type(&htab_lru_type);
 	return 0;
 }
 late_initcall(register_htab_map);
