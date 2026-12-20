@@ -1342,22 +1342,29 @@ static int bpf_prog_get_info_by_fd(struct bpf_prog *prog,
 	struct bpf_prog_info __user *uinfo = u64_to_ptr(attr->info.info);
 	struct bpf_prog_info info = {};
 	u32 info_len = attr->info.info_len;
+	u32 unr_map_ids;
+	u64 umap_ids_val;
 	u32 ulen;
 
 	ulen = min_t(u32, sizeof(info), info_len);
 	if (ulen && copy_from_user(&info, uinfo, ulen))
 		return -EFAULT;
 
+	unr_map_ids = info.nr_map_ids;
+	umap_ids_val = info.map_ids;
+
+	memset(&info, 0, sizeof(info));
 	info.type = prog->type;
 	info.id = prog->aux->id;
 	info.jited_prog_len = prog->jited_len;
 	info.gpl_compatible = prog->gpl_compatible;
 	info.xlated_prog_len = prog->len * sizeof(struct bpf_insn);
 	memcpy(info.name, prog->aux->name, sizeof(info.name));
+	info.map_ids = umap_ids_val;
 
-	if (info.nr_map_ids && info.map_ids) {
-		u32 __user *umap_ids = u64_to_ptr(info.map_ids);
-		u32 i, cnt = min_t(u32, info.nr_map_ids, prog->aux->used_map_cnt);
+	if (unr_map_ids && umap_ids_val) {
+		u32 __user *umap_ids = u64_to_ptr(umap_ids_val);
+		u32 i, cnt = min_t(u32, unr_map_ids, prog->aux->used_map_cnt);
 
 		for (i = 0; i < cnt; i++) {
 			u32 map_id = prog->aux->used_maps[i]->id;
@@ -1387,8 +1394,6 @@ static int bpf_map_get_info_by_fd(struct bpf_map *map,
 	u32 ulen;
 
 	ulen = min_t(u32, sizeof(info), info_len);
-	if (ulen && copy_from_user(&info, uinfo, ulen))
-		return -EFAULT;
 
 	info.type = map->map_type;
 	info.id = map->id;
