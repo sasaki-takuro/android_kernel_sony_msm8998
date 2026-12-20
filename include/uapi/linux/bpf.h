@@ -94,7 +94,7 @@ enum bpf_cmd {
 	BPF_MAP_GET_FD_BY_ID,
 	BPF_OBJ_GET_INFO_BY_FD,
 	BPF_PROG_QUERY,
-	BPF_MAP_FREEZE = 23,
+	BPF_MAP_FREEZE = 22,
 };
 
 enum bpf_map_type {
