@@ -59,7 +59,10 @@ static inline void psi_memstall_leave(unsigned long *flags) {}
 #ifdef CONFIG_CGROUPS
 static inline int psi_cgroup_alloc(struct cgroup *cgrp) { return 0; }
 static inline void psi_cgroup_free(struct cgroup *cgrp) {}
-static inline void cgroup_move_task(struct task_struct *p, struct css_set *to) {}
+static inline void cgroup_move_task(struct task_struct *p, struct css_set *to)
+{
+	rcu_assign_pointer(p->cgroups, to);
+}
 #endif
 
 #endif /* CONFIG_PSI */
