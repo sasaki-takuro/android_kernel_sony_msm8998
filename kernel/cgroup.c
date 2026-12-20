@@ -2554,6 +2554,8 @@ static int cgroup_taskset_migrate(struct cgroup_taskset *tset,
 	struct task_struct *task, *tmp_task;
 	struct css_set *cset, *tmp_cset;
 	int ssid, failed_ssid, ret;
+	bool freeze_needed = false;
+	bool unfreeze_needed = false;
 
 	/* methods shouldn't be called if no task is actually migrating */
 	if (list_empty(&tset->src_csets))
@@ -2586,14 +2588,34 @@ static int cgroup_taskset_migrate(struct cgroup_taskset *tset,
 
 			get_css_set(to_cset);
 			css_set_move_task(task, from_cset, to_cset, true);
-			if (from_frozen != to_frozen && !(task->flags & PF_KTHREAD))
-				cgroup_freeze_task(task, to_frozen);
+			if (from_frozen != to_frozen && !(task->flags & PF_KTHREAD)) {
+				if (to_frozen)
+					freeze_needed = true;
+				else
+					unfreeze_needed = true;
+			}
 			cgroup_update_frozen(from_cset->dfl_cgrp);
 			cgroup_update_frozen(to_cset->dfl_cgrp);
 			put_css_set_locked(from_cset);
 		}
 	}
 	spin_unlock_irq(&css_set_lock);
+
+	if (freeze_needed || unfreeze_needed) {
+		list_for_each_entry(cset, &tset->dst_csets, mg_node) {
+			bool to_frozen = cset->dfl_cgrp->e_freeze > 0;
+
+			if ((to_frozen && !freeze_needed) ||
+			    (!to_frozen && !unfreeze_needed))
+				continue;
+
+			list_for_each_entry(task, &cset->mg_tasks, cg_list) {
+				if (task->flags & PF_KTHREAD)
+					continue;
+				cgroup_freeze_task(task, to_frozen);
+			}
+		}
+	}
 
 	/*
 	 * Migration is committed, all target tasks are now on dst_csets.
@@ -6254,6 +6276,7 @@ void cgroup_post_fork(struct task_struct *child)
 	 */
 	if (use_task_css_set_links) {
 		struct css_set *cset;
+		bool freeze = false;
 
 		spin_lock_irq(&css_set_lock);
 		cset = task_css_set(current);
@@ -6262,11 +6285,28 @@ void cgroup_post_fork(struct task_struct *child)
 			css_set_move_task(child, NULL, cset, false);
 			if (cset->dfl_cgrp->e_freeze > 0 &&
 			    !(child->flags & PF_KTHREAD)) {
-				cgroup_freeze_task(child, true);
+				freeze = true;
 				cgroup_update_frozen(cset->dfl_cgrp);
 			}
 		}
 		spin_unlock_irq(&css_set_lock);
+
+		if (freeze) {
+			unsigned long flags;
+
+			if (lock_task_sighand(child, &flags)) {
+				bool do_freeze;
+
+				spin_lock(&css_set_lock);
+				do_freeze = task_css_set(child)->dfl_cgrp->e_freeze > 0;
+				spin_unlock(&css_set_lock);
+				if (do_freeze) {
+					task_set_jobctl_pending(child, JOBCTL_TRAP_FREEZE);
+					signal_wake_up(child, false);
+				}
+				unlock_task_sighand(child, &flags);
+			}
+		}
 	}
 
 	/*
