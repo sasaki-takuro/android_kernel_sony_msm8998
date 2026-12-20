@@ -16,6 +16,9 @@
 
 /* non-UAPI internal defines */
 #define RINGBUF_MAX_RECORD_SZ (UINT_MAX / 4)
+#define RINGBUF_PGOFF		1
+#define RINGBUF_POS_PAGES	2
+#define RINGBUF_META_PAGES	(RINGBUF_PGOFF + RINGBUF_POS_PAGES)
 
 struct bpf_ringbuf_hdr {
 	u32 len;
@@ -29,7 +32,6 @@ struct bpf_ringbuf {
 	struct page **pages;
 	int nr_pages;
 	int nr_data_pages;
-	void *vmap_base;
 	unsigned long *consumer_pos;
 	unsigned long *producer_pos;
 	void *data;
@@ -40,10 +42,6 @@ struct bpf_ringbuf_map {
 	struct bpf_map map;
 	struct bpf_ringbuf *rb;
 };
-
-/* 8-byte ring buffer record header alignment */
-#define RINGBUF_POS_TO_PGOFF(pos) \
-	((((pos) >> PAGE_SHIFT) + 2) << PAGE_SHIFT)
 
 static void bpf_ringbuf_notify(struct irq_work *work)
 {
@@ -56,29 +54,23 @@ static struct bpf_ringbuf *bpf_ringbuf_area_alloc(size_t data_sz, int numa_node)
 {
 	const gfp_t flags = GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN;
 	int nr_data_pages = data_sz >> PAGE_SHIFT;
-	int nr_meta_pages = 2; /* consumer page + producer page */
+	int nr_meta_pages = RINGBUF_META_PAGES; /* rb + consumer + producer */
 	int nr_pages = nr_meta_pages + nr_data_pages;
 	int nr_vmap_pages = nr_meta_pages + 2 * nr_data_pages;
 	struct page **pages, **vmap_pages, *page;
 	struct bpf_ringbuf *rb;
-	void *vmap_base;
 	int i;
 
-	rb = kzalloc_node(sizeof(*rb), GFP_KERNEL, numa_node);
-	if (!rb)
-		return NULL;
+	BUILD_BUG_ON(sizeof(*rb) > PAGE_SIZE);
 
 	pages = kzalloc_node(nr_pages * sizeof(*pages), GFP_KERNEL, numa_node);
-	if (!pages) {
-		kfree(rb);
+	if (!pages)
 		return NULL;
-	}
 
 	vmap_pages = kzalloc_node(nr_vmap_pages * sizeof(*vmap_pages),
 				  GFP_KERNEL, numa_node);
 	if (!vmap_pages) {
 		kfree(pages);
-		kfree(rb);
 		return NULL;
 	}
 
@@ -89,37 +81,37 @@ static struct bpf_ringbuf *bpf_ringbuf_area_alloc(size_t data_sz, int numa_node)
 				__free_page(pages[i]);
 			kfree(vmap_pages);
 			kfree(pages);
-			kfree(rb);
 			return NULL;
 		}
 		pages[i] = page;
 	}
 
-	/* Map consumer (0), producer (1), and data pages twice (2..1+2*N) */
-	vmap_pages[0] = pages[0];
-	vmap_pages[1] = pages[1];
+	/* Map struct bpf_ringbuf (0), consumer (1), producer (2),
+	 * and data pages twice (3..2+2*N).
+	 */
+	for (i = 0; i < nr_meta_pages; i++)
+		vmap_pages[i] = pages[i];
 	for (i = 0; i < nr_data_pages; i++) {
-		vmap_pages[2 + i] = pages[2 + i];
-		vmap_pages[2 + nr_data_pages + i] = pages[2 + i];
+		vmap_pages[nr_meta_pages + i] = pages[nr_meta_pages + i];
+		vmap_pages[nr_meta_pages + nr_data_pages + i] =
+			pages[nr_meta_pages + i];
 	}
 
-	vmap_base = vmap(vmap_pages, nr_vmap_pages, VM_MAP, PAGE_KERNEL);
+	rb = vmap(vmap_pages, nr_vmap_pages, VM_MAP, PAGE_KERNEL);
 	kfree(vmap_pages);
-	if (!vmap_base) {
+	if (!rb) {
 		for (i = 0; i < nr_pages; i++)
 			__free_page(pages[i]);
 		kfree(pages);
-		kfree(rb);
 		return NULL;
 	}
 
 	rb->pages = pages;
 	rb->nr_pages = nr_pages;
 	rb->nr_data_pages = nr_data_pages;
-	rb->vmap_base = vmap_base;
-	rb->consumer_pos = vmap_base;
-	rb->producer_pos = vmap_base + PAGE_SIZE;
-	rb->data = vmap_base + 2 * PAGE_SIZE;
+	rb->consumer_pos = (unsigned long *)((void *)rb + RINGBUF_PGOFF * PAGE_SIZE);
+	rb->producer_pos = (unsigned long *)((void *)rb + (RINGBUF_PGOFF + 1) * PAGE_SIZE);
+	rb->data = (void *)rb + RINGBUF_META_PAGES * PAGE_SIZE;
 	rb->mask = data_sz - 1;
 
 	init_waitqueue_head(&rb->waitq);
@@ -131,25 +123,26 @@ static struct bpf_ringbuf *bpf_ringbuf_area_alloc(size_t data_sz, int numa_node)
 
 static void bpf_ringbuf_free(struct bpf_ringbuf *rb)
 {
-	int i;
+	struct page **pages;
+	int nr_pages, i;
 
 	if (!rb)
 		return;
 
 	irq_work_sync(&rb->work);
 
-	if (rb->vmap_base)
-		vunmap(rb->vmap_base);
+	pages = rb->pages;
+	nr_pages = rb->nr_pages;
 
-	if (rb->pages) {
-		for (i = 0; i < rb->nr_pages; i++) {
-			if (rb->pages[i])
-				__free_page(rb->pages[i]);
+	vunmap(rb);
+
+	if (pages) {
+		for (i = 0; i < nr_pages; i++) {
+			if (pages[i])
+				__free_page(pages[i]);
 		}
-		kfree(rb->pages);
+		kfree(pages);
 	}
-
-	kfree(rb);
 }
 
 static struct bpf_map *ringbuf_map_alloc(union bpf_attr *attr)
@@ -185,8 +178,7 @@ static struct bpf_map *ringbuf_map_alloc(union bpf_attr *attr)
 	rb_map->map.map_flags = attr->map_flags;
 
 	cost = sizeof(struct bpf_ringbuf_map) +
-	       sizeof(struct bpf_ringbuf) +
-	       attr->max_entries + 2 * PAGE_SIZE;
+	       attr->max_entries + RINGBUF_META_PAGES * PAGE_SIZE;
 	rb_map->map.pages = round_up(cost, PAGE_SIZE) >> PAGE_SHIFT;
 
 	rb_map->rb = bpf_ringbuf_area_alloc(attr->max_entries, NUMA_NO_NODE);
@@ -253,7 +245,7 @@ static int ringbuf_map_mmap(struct bpf_map *map, struct vm_area_struct *vma)
 	}
 
 	nr_vma_pages = vma_pages(vma);
-	max_vma_pages = 2 + 2 * (unsigned long)rb->nr_data_pages;
+	max_vma_pages = RINGBUF_POS_PAGES + 2 * (unsigned long)rb->nr_data_pages;
 	if (vma->vm_pgoff >= max_vma_pages ||
 	    nr_vma_pages > max_vma_pages - vma->vm_pgoff)
 		return -EINVAL;
@@ -265,12 +257,13 @@ static int ringbuf_map_mmap(struct bpf_map *map, struct vm_area_struct *vma)
 		struct page *page;
 
 		pgoff = vma->vm_pgoff + i;
-		if (pgoff < 2) {
-			page = rb->pages[pgoff];
+		if (pgoff < RINGBUF_POS_PAGES) {
+			page = rb->pages[RINGBUF_PGOFF + pgoff];
 		} else {
-			unsigned long data_idx = (pgoff - 2) % rb->nr_data_pages;
+			unsigned long data_idx =
+				(pgoff - RINGBUF_POS_PAGES) % rb->nr_data_pages;
 
-			page = rb->pages[2 + data_idx];
+			page = rb->pages[RINGBUF_META_PAGES + data_idx];
 		}
 
 		err = vm_insert_page(vma, addr, page);
@@ -330,10 +323,10 @@ late_initcall(register_ringbuf_map);
  * restore struct bpf_ringbuf * from record pointer. This page offset is
  * stored in offset 4 of record metadata header.
  */
-static size_t bpf_ringbuf_rec_pg_off(struct bpf_ringbuf *rb,
-				     struct bpf_ringbuf_hdr *hdr)
+static unsigned long bpf_ringbuf_rec_pg_off(struct bpf_ringbuf *rb,
+					    struct bpf_ringbuf_hdr *hdr)
 {
-	return (void *)hdr - (void *)rb->vmap_base;
+	return ((unsigned long)hdr & PAGE_MASK) - (unsigned long)rb;
 }
 
 /* Given pointer to ring buffer record header, restore pointer to struct
@@ -350,11 +343,11 @@ bpf_ringbuf_restore_from_rec(struct bpf_ringbuf_hdr *hdr)
 
 static void *__bpf_ringbuf_reserve(struct bpf_ringbuf *rb, u64 size)
 {
-	unsigned long cons_pos, prod_pos, new_prod_pos, flags;
-	u32 len, pg_off;
+	unsigned long cons_pos, prod_pos, new_prod_pos, flags, pg_off;
+	u32 len;
 	struct bpf_ringbuf_hdr *hdr;
 
-	if (unlikely(size > RINGBUF_MAX_RECORD_SZ))
+	if (unlikely(!size || size > RINGBUF_MAX_RECORD_SZ))
 		return NULL;
 
 	len = round_up(size + BPF_RINGBUF_HDR_SZ, 8);
@@ -475,7 +468,7 @@ BPF_CALL_4(bpf_ringbuf_output, struct bpf_map *, map, void *, data, u64, size,
 	struct bpf_ringbuf_map *rb_map;
 	void *rec;
 
-	if (unlikely(flags & ~(BPF_RB_NO_WAKEUP | BPF_RB_FORCE_WAKEUP)))
+	if (unlikely(!size || (flags & ~(BPF_RB_NO_WAKEUP | BPF_RB_FORCE_WAKEUP))))
 		return -EINVAL;
 
 	rb_map = container_of(map, struct bpf_ringbuf_map, map);
