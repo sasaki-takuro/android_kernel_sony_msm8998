@@ -1568,22 +1568,38 @@ static int bpf_prog_get_info_by_fd(struct bpf_prog *prog,
 	struct bpf_prog_info __user *uinfo = u64_to_ptr(attr->info.info);
 	struct bpf_prog_info info = {};
 	u32 info_len = attr->info.info_len;
+	u32 unr_map_ids, ufunc_rec_size, unr_func_info;
+	u32 uline_rec_size, unr_line_info;
+	u64 umap_ids_val, ufunc_info_val, uline_info_val;
 	u32 ulen;
 
 	ulen = min_t(u32, sizeof(info), info_len);
 	if (ulen && copy_from_user(&info, uinfo, ulen))
 		return -EFAULT;
 
+	unr_map_ids = info.nr_map_ids;
+	umap_ids_val = info.map_ids;
+	ufunc_rec_size = info.func_info_rec_size;
+	unr_func_info = info.nr_func_info;
+	ufunc_info_val = info.func_info;
+	uline_rec_size = info.line_info_rec_size;
+	unr_line_info = info.nr_line_info;
+	uline_info_val = info.line_info;
+
+	memset(&info, 0, sizeof(info));
 	info.type = prog->type;
 	info.id = prog->aux->id;
 	info.jited_prog_len = prog->jited_len;
 	info.gpl_compatible = prog->gpl_compatible;
 	info.xlated_prog_len = prog->len * sizeof(struct bpf_insn);
 	memcpy(info.name, prog->aux->name, sizeof(info.name));
+	info.map_ids = umap_ids_val;
+	info.func_info = ufunc_info_val;
+	info.line_info = uline_info_val;
 
-	if (info.nr_map_ids && info.map_ids) {
-		u32 __user *umap_ids = u64_to_ptr(info.map_ids);
-		u32 i, cnt = min_t(u32, info.nr_map_ids, prog->aux->used_map_cnt);
+	if (unr_map_ids && umap_ids_val) {
+		u32 __user *umap_ids = u64_to_ptr(umap_ids_val);
+		u32 i, cnt = min_t(u32, unr_map_ids, prog->aux->used_map_cnt);
 
 		for (i = 0; i < cnt; i++) {
 			u32 map_id = prog->aux->used_maps[i]->id;
@@ -1598,45 +1614,35 @@ static int bpf_prog_get_info_by_fd(struct bpf_prog *prog,
 		info.btf_id = btf_id(prog->aux->btf);
 
 	if (prog->aux->func_info_cnt) {
-		u32 urec_size = info.func_info_rec_size;
-		u32 ucnt = info.nr_func_info;
-		void __user *ufunc_info = u64_to_ptr(info.func_info);
+		void __user *ufunc_info = u64_to_ptr(ufunc_info_val);
 
 		info.func_info_rec_size = sizeof(struct bpf_func_info);
 		info.nr_func_info = prog->aux->func_info_cnt;
-		if (ucnt && ufunc_info) {
-			u32 cnt = min_t(u32, ucnt, prog->aux->func_info_cnt);
+		if (unr_func_info && ufunc_info) {
+			u32 cnt = min_t(u32, unr_func_info, prog->aux->func_info_cnt);
 
-			if (urec_size != sizeof(struct bpf_func_info))
+			if (ufunc_rec_size != sizeof(struct bpf_func_info))
 				return -EINVAL;
 			if (copy_to_user(ufunc_info, prog->aux->func_info,
 					 (size_t)cnt * sizeof(struct bpf_func_info)))
 				return -EFAULT;
 		}
-	} else {
-		info.func_info_rec_size = 0;
-		info.nr_func_info = 0;
 	}
 
 	if (prog->aux->nr_linfo) {
-		u32 urec_size = info.line_info_rec_size;
-		u32 ucnt = info.nr_line_info;
-		void __user *uline_info = u64_to_ptr(info.line_info);
+		void __user *uline_info = u64_to_ptr(uline_info_val);
 
 		info.line_info_rec_size = sizeof(struct bpf_line_info);
 		info.nr_line_info = prog->aux->nr_linfo;
-		if (ucnt && uline_info) {
-			u32 cnt = min_t(u32, ucnt, prog->aux->nr_linfo);
+		if (unr_line_info && uline_info) {
+			u32 cnt = min_t(u32, unr_line_info, prog->aux->nr_linfo);
 
-			if (urec_size != sizeof(struct bpf_line_info))
+			if (uline_rec_size != sizeof(struct bpf_line_info))
 				return -EINVAL;
 			if (copy_to_user(uline_info, prog->aux->linfo,
 					 (size_t)cnt * sizeof(struct bpf_line_info)))
 				return -EFAULT;
 		}
-	} else {
-		info.line_info_rec_size = 0;
-		info.nr_line_info = 0;
 	}
 
 	if (ulen && copy_to_user(uinfo, &info, ulen))
@@ -1658,8 +1664,6 @@ static int bpf_map_get_info_by_fd(struct bpf_map *map,
 	u32 ulen;
 
 	ulen = min_t(u32, sizeof(info), info_len);
-	if (ulen && copy_from_user(&info, uinfo, ulen))
-		return -EFAULT;
 
 	info.type = map->map_type;
 	info.id = map->id;

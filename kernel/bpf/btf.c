@@ -251,7 +251,9 @@ int btf_get_info_by_fd(const struct btf *btf,
 	struct bpf_btf_info info = {};
 	u32 info_len = attr->info.info_len;
 	void __user *ubtf;
+	char __user *uname;
 	u32 ubtf_size;
+	u32 uname_len;
 	u32 ulen;
 	int err;
 
@@ -268,17 +270,28 @@ int btf_get_info_by_fd(const struct btf *btf,
 
 	ubtf = btf_u64_to_ptr(info.btf);
 	ubtf_size = info.btf_size;
+	uname = btf_u64_to_ptr(info.name);
+	uname_len = info.name_len;
 
-	if (ubtf_size && !ubtf)
+	if ((ubtf_size && !ubtf) || (uname_len && !uname))
 		return -EINVAL;
 
 	info.id = btf->id;
 	info.btf_size = btf->data_size;
+	info.name_len = 0;
+	info.kernel_btf = 0;
 
 	if (ubtf && ubtf_size) {
 		u32 copy_len = min_t(u32, ubtf_size, btf->data_size);
 
 		if (copy_to_user(ubtf, btf->data, copy_len))
+			return -EFAULT;
+	}
+
+	if (uname && uname_len) {
+		char nul = '\0';
+
+		if (put_user(nul, uname))
 			return -EFAULT;
 	}
 
