@@ -15,6 +15,7 @@
 
 struct perf_event;
 struct bpf_map;
+struct btf;
 struct poll_table_struct;
 
 /* map is generic key/value storage optionally accesible by eBPF programs */
@@ -62,6 +63,9 @@ struct bpf_map {
 	atomic_t usercnt;
 	struct work_struct work;
 	u32 id;
+	u32 btf_key_type_id;
+	u32 btf_value_type_id;
+	struct btf *btf;
 	char name[BPF_OBJ_NAME_LEN];
 #ifdef CONFIG_SECURITY
 	void *security;
@@ -208,6 +212,11 @@ struct bpf_prog_aux {
 	struct bpf_map **used_maps;
 	struct bpf_prog *prog;
 	struct user_struct *user;
+	struct btf *btf;
+	u32 func_info_cnt;
+	struct bpf_func_info *func_info;
+	u32 nr_linfo;
+	struct bpf_line_info *linfo;
 #ifdef CONFIG_SECURITY
 	void *security;
 #endif

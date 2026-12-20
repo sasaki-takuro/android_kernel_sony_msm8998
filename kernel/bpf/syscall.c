@@ -10,6 +10,7 @@
  * General Public License for more details.
  */
 #include <linux/bpf.h>
+#include <linux/btf.h>
 #include <linux/syscalls.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
@@ -20,6 +21,7 @@
 #include <linux/filter.h>
 #include <linux/poll.h>
 #include <linux/mm.h>
+#include <linux/overflow.h>
 #include <linux/version.h>
 #include <linux/idr.h>
 #include <linux/ctype.h>
@@ -205,6 +207,7 @@ static void bpf_map_free_deferred(struct work_struct *work)
 	bpf_map_free_id(map);
 	bpf_map_uncharge_memlock(map);
 	security_bpf_map_free(map);
+	btf_put(map->btf);
 	/* implementation dependent freeing */
 	map->ops->map_free(map);
 }
@@ -355,7 +358,7 @@ int bpf_get_file_flag(int flags)
 		   offsetof(union bpf_attr, CMD##_LAST_FIELD) - \
 		   sizeof(attr->CMD##_LAST_FIELD)) != NULL
 
-#define BPF_MAP_CREATE_LAST_FIELD map_ifindex
+#define BPF_MAP_CREATE_LAST_FIELD btf_value_type_id
 /* called via syscall */
 static int map_create(union bpf_attr *attr)
 {
@@ -379,6 +382,39 @@ static int map_create(union bpf_attr *attr)
 	map = find_and_alloc_map(attr);
 	if (IS_ERR(map))
 		return PTR_ERR(map);
+
+	map->btf = NULL;
+	map->btf_key_type_id = 0;
+	map->btf_value_type_id = 0;
+
+	if (attr->btf_key_type_id || attr->btf_value_type_id) {
+		struct btf *btf;
+
+		if (!attr->btf_key_type_id || !attr->btf_value_type_id) {
+			err = -EINVAL;
+			goto free_map_nouncharge;
+		}
+
+		btf = btf_get_by_fd(attr->btf_fd);
+		if (IS_ERR(btf)) {
+			err = PTR_ERR(btf);
+			goto free_map_nouncharge;
+		}
+
+		err = btf_check_type_size(btf, attr->btf_key_type_id,
+					  map->key_size);
+		if (!err)
+			err = btf_check_type_size(btf, attr->btf_value_type_id,
+						  map->value_size);
+		if (err) {
+			btf_put(btf);
+			goto free_map_nouncharge;
+		}
+
+		map->btf = btf;
+		map->btf_key_type_id = attr->btf_key_type_id;
+		map->btf_value_type_id = attr->btf_value_type_id;
+	}
 
 	err = bpf_obj_name_cpy(map->name, attr->map_name);
 	if (err)
@@ -413,6 +449,7 @@ free_map:
 free_map_sec:
 	security_bpf_map_free(map);
 free_map_nouncharge:
+	btf_put(map->btf);
 	map->ops->map_free(map);
 	return err;
 }
@@ -967,7 +1004,192 @@ struct bpf_prog *bpf_prog_get_type(u32 ufd, enum bpf_prog_type type)
 EXPORT_SYMBOL_GPL(bpf_prog_get_type);
 
 /* last field in 'union bpf_attr' used by this command */
-#define	BPF_PROG_LOAD_LAST_FIELD expected_attach_type
+#define BPF_PROG_LOAD_LAST_FIELD line_info_cnt
+
+#define BPF_BTF_INFO_REC_MAX_SIZE 256
+
+static int bpf_check_uarg_tail_zero(const void __user *uaddr,
+				    size_t expected_size,
+				    size_t actual_size)
+{
+	const unsigned char __user *addr;
+	const unsigned char __user *end;
+	unsigned char val;
+	int err;
+
+	if (actual_size <= expected_size)
+		return 0;
+
+	addr = (const unsigned char __user *)uaddr + expected_size;
+	end = (const unsigned char __user *)uaddr + actual_size;
+	for (; addr < end; addr++) {
+		err = get_user(val, addr);
+		if (err)
+			return err;
+		if (val)
+			return -E2BIG;
+	}
+	return 0;
+}
+
+static int bpf_check_prog_func_info(struct bpf_prog *prog,
+				    const struct btf *btf,
+				    const union bpf_attr *attr,
+				    union bpf_attr __user *uattr)
+{
+	const u32 min_size = sizeof(struct bpf_func_info);
+	u32 urec_size = attr->func_info_rec_size;
+	u32 cnt = attr->func_info_cnt;
+	const void __user *ufunc_info;
+	struct bpf_func_info *kinfo;
+	size_t alloc_sz;
+	u32 i;
+	int err;
+
+	if (!cnt)
+		return 0;
+
+	if (cnt > prog->len || !attr->func_info)
+		return -EINVAL;
+
+	if (urec_size < min_size || urec_size > BPF_BTF_INFO_REC_MAX_SIZE ||
+	    (urec_size % sizeof(u32)))
+		return -EINVAL;
+
+	if (check_mul_overflow((size_t)cnt, sizeof(*kinfo), &alloc_sz))
+		return -E2BIG;
+
+	kinfo = bpf_map_area_alloc(alloc_sz);
+	if (!kinfo)
+		return -ENOMEM;
+
+	ufunc_info = u64_to_ptr(attr->func_info);
+	for (i = 0; i < cnt; i++) {
+		const void __user *urec = ufunc_info + (size_t)i * urec_size;
+
+		if (copy_from_user(&kinfo[i], urec, min_size)) {
+			err = -EFAULT;
+			goto err_free;
+		}
+
+		err = bpf_check_uarg_tail_zero(urec, min_size, urec_size);
+		if (err) {
+			if (err == -E2BIG &&
+			    put_user(min_size, &uattr->func_info_rec_size))
+				err = -EFAULT;
+			goto err_free;
+		}
+
+		if (kinfo[i].insn_off >= prog->len ||
+		    (i == 0 && kinfo[i].insn_off != 0) ||
+		    (i > 0 && kinfo[i].insn_off <= kinfo[i - 1].insn_off) ||
+		    !btf_type_is_func(btf, kinfo[i].type_id)) {
+			err = -EINVAL;
+			goto err_free;
+		}
+	}
+
+	prog->aux->func_info = kinfo;
+	prog->aux->func_info_cnt = cnt;
+	return 0;
+
+err_free:
+	kvfree(kinfo);
+	return err;
+}
+
+static int bpf_check_prog_line_info(struct bpf_prog *prog,
+				    const struct btf *btf,
+				    const union bpf_attr *attr,
+				    union bpf_attr __user *uattr)
+{
+	const u32 min_size = sizeof(struct bpf_line_info);
+	u32 urec_size = attr->line_info_rec_size;
+	u32 cnt = attr->line_info_cnt;
+	const void __user *uline_info;
+	struct bpf_line_info *klinfo;
+	size_t alloc_sz;
+	u32 i;
+	int err;
+
+	if (!cnt)
+		return 0;
+
+	if (cnt > prog->len || !attr->line_info)
+		return -EINVAL;
+
+	if (urec_size < min_size || urec_size > BPF_BTF_INFO_REC_MAX_SIZE ||
+	    (urec_size % sizeof(u32)))
+		return -EINVAL;
+
+	if (check_mul_overflow((size_t)cnt, sizeof(*klinfo), &alloc_sz))
+		return -E2BIG;
+
+	klinfo = bpf_map_area_alloc(alloc_sz);
+	if (!klinfo)
+		return -ENOMEM;
+
+	uline_info = u64_to_ptr(attr->line_info);
+	for (i = 0; i < cnt; i++) {
+		const void __user *urec = uline_info + (size_t)i * urec_size;
+
+		if (copy_from_user(&klinfo[i], urec, min_size)) {
+			err = -EFAULT;
+			goto err_free;
+		}
+
+		err = bpf_check_uarg_tail_zero(urec, min_size, urec_size);
+		if (err) {
+			if (err == -E2BIG &&
+			    put_user(min_size, &uattr->line_info_rec_size))
+				err = -EFAULT;
+			goto err_free;
+		}
+
+		if (klinfo[i].insn_off >= prog->len ||
+		    (i > 0 && klinfo[i].insn_off <= klinfo[i - 1].insn_off) ||
+		    !btf_str_valid(btf, klinfo[i].file_name_off) ||
+		    !btf_str_valid(btf, klinfo[i].line_off)) {
+			err = -EINVAL;
+			goto err_free;
+		}
+	}
+
+	prog->aux->linfo = klinfo;
+	prog->aux->nr_linfo = cnt;
+	return 0;
+
+err_free:
+	kvfree(klinfo);
+	return err;
+}
+
+static int bpf_check_prog_btf_info(struct bpf_prog *prog,
+				   const union bpf_attr *attr,
+				   union bpf_attr __user *uattr)
+{
+	struct btf *btf;
+	int err;
+
+	if (!attr->func_info_cnt && !attr->line_info_cnt)
+		return 0;
+
+	btf = btf_get_by_fd(attr->prog_btf_fd);
+	if (IS_ERR(btf))
+		return PTR_ERR(btf);
+
+	prog->aux->btf = btf;
+
+	err = bpf_check_prog_func_info(prog, btf, attr, uattr);
+	if (err)
+		return err;
+
+	err = bpf_check_prog_line_info(prog, btf, attr, uattr);
+	if (err)
+		return err;
+
+	return 0;
+}
 
 static int bpf_prog_load_check_attach(enum bpf_prog_type prog_type,
 				      enum bpf_attach_type expected_attach_type)
@@ -992,7 +1214,7 @@ static int bpf_prog_load_check_attach(enum bpf_prog_type prog_type,
 	}
 }
 
-static int bpf_prog_load(union bpf_attr *attr)
+static int bpf_prog_load(union bpf_attr *attr, union bpf_attr __user *uattr)
 {
 	enum bpf_prog_type type = attr->prog_type;
 	struct bpf_prog *prog;
@@ -1056,6 +1278,10 @@ static int bpf_prog_load(union bpf_attr *attr)
 
 	/* find program type: socket_filter vs tracing_filter */
 	err = find_prog_type(type, prog);
+	if (err < 0)
+		goto free_prog;
+
+	err = bpf_check_prog_btf_info(prog, attr, uattr);
 	if (err < 0)
 		goto free_prog;
 
@@ -1368,6 +1594,51 @@ static int bpf_prog_get_info_by_fd(struct bpf_prog *prog,
 	}
 	info.nr_map_ids = prog->aux->used_map_cnt;
 
+	if (prog->aux->btf)
+		info.btf_id = btf_id(prog->aux->btf);
+
+	if (prog->aux->func_info_cnt) {
+		u32 urec_size = info.func_info_rec_size;
+		u32 ucnt = info.nr_func_info;
+		void __user *ufunc_info = u64_to_ptr(info.func_info);
+
+		info.func_info_rec_size = sizeof(struct bpf_func_info);
+		info.nr_func_info = prog->aux->func_info_cnt;
+		if (ucnt && ufunc_info) {
+			u32 cnt = min_t(u32, ucnt, prog->aux->func_info_cnt);
+
+			if (urec_size != sizeof(struct bpf_func_info))
+				return -EINVAL;
+			if (copy_to_user(ufunc_info, prog->aux->func_info,
+					 (size_t)cnt * sizeof(struct bpf_func_info)))
+				return -EFAULT;
+		}
+	} else {
+		info.func_info_rec_size = 0;
+		info.nr_func_info = 0;
+	}
+
+	if (prog->aux->nr_linfo) {
+		u32 urec_size = info.line_info_rec_size;
+		u32 ucnt = info.nr_line_info;
+		void __user *uline_info = u64_to_ptr(info.line_info);
+
+		info.line_info_rec_size = sizeof(struct bpf_line_info);
+		info.nr_line_info = prog->aux->nr_linfo;
+		if (ucnt && uline_info) {
+			u32 cnt = min_t(u32, ucnt, prog->aux->nr_linfo);
+
+			if (urec_size != sizeof(struct bpf_line_info))
+				return -EINVAL;
+			if (copy_to_user(uline_info, prog->aux->linfo,
+					 (size_t)cnt * sizeof(struct bpf_line_info)))
+				return -EFAULT;
+		}
+	} else {
+		info.line_info_rec_size = 0;
+		info.nr_line_info = 0;
+	}
+
 	if (ulen && copy_to_user(uinfo, &info, ulen))
 		return -EFAULT;
 
@@ -1397,6 +1668,11 @@ static int bpf_map_get_info_by_fd(struct bpf_map *map,
 	info.max_entries = map->max_entries;
 	info.map_flags = map->map_flags;
 	memcpy(info.name, map->name, sizeof(info.name));
+	if (map->btf) {
+		info.btf_id = btf_id(map->btf);
+		info.btf_key_type_id = map->btf_key_type_id;
+		info.btf_value_type_id = map->btf_value_type_id;
+	}
 
 	if (ulen && copy_to_user(uinfo, &info, ulen))
 		return -EFAULT;
@@ -1454,6 +1730,8 @@ static int bpf_obj_get_info_by_fd(const union bpf_attr *attr,
 		err = bpf_prog_get_info_by_fd(f.file->private_data, attr, uattr);
 	else if (f.file->f_op == &bpf_map_fops)
 		err = bpf_map_get_info_by_fd(f.file->private_data, attr, uattr);
+	else if (f.file->f_op == &btf_fops)
+		err = btf_get_info_by_fd(f.file->private_data, attr, uattr);
 	else
 		err = -EINVAL;
 
@@ -1528,6 +1806,43 @@ static int bpf_map_get_fd_by_id(const union bpf_attr *attr)
 	return fd;
 }
 
+#define BPF_BTF_LOAD_LAST_FIELD btf_log_level
+
+static int bpf_btf_load(const union bpf_attr *attr)
+{
+	if (CHECK_ATTR(BPF_BTF_LOAD))
+		return -EINVAL;
+
+	return btf_new_fd(attr);
+}
+
+static int bpf_btf_get_fd_by_id(const union bpf_attr *attr)
+{
+	if (CHECK_ATTR(BPF_OBJ_GET_FD_BY_ID) || attr->open_flags)
+		return -EINVAL;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	return btf_get_fd_by_id(attr->btf_id);
+}
+
+static int bpf_btf_get_next_id(const union bpf_attr *attr,
+			       union bpf_attr __user *uattr)
+{
+	u32 next_id;
+	int err;
+
+	if (CHECK_ATTR(BPF_OBJ_GET_NEXT_ID) || attr->open_flags)
+		return -EINVAL;
+
+	err = btf_get_next_id(attr->start_id, &next_id);
+	if (!err)
+		err = put_user(next_id, &uattr->next_id);
+
+	return err;
+}
+
 SYSCALL_DEFINE3(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, size)
 {
 	union bpf_attr attr;
@@ -1591,7 +1906,7 @@ SYSCALL_DEFINE3(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, siz
 		err = map_get_next_key(&attr);
 		break;
 	case BPF_PROG_LOAD:
-		err = bpf_prog_load(&attr);
+		err = bpf_prog_load(&attr, uattr);
 		break;
 	case BPF_OBJ_PIN:
 		err = bpf_obj_pin(&attr);
@@ -1616,6 +1931,15 @@ SYSCALL_DEFINE3(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, siz
 		break;
 	case BPF_MAP_FREEZE:
 		err = map_freeze(&attr);
+		break;
+	case BPF_BTF_LOAD:
+		err = bpf_btf_load(&attr);
+		break;
+	case BPF_BTF_GET_FD_BY_ID:
+		err = bpf_btf_get_fd_by_id(&attr);
+		break;
+	case BPF_BTF_GET_NEXT_ID:
+		err = bpf_btf_get_next_id(&attr, uattr);
 		break;
 
 #ifdef CONFIG_CGROUP_BPF

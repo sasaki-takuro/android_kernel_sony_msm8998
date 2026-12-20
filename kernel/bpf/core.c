@@ -27,6 +27,8 @@
 #include <linux/random.h>
 #include <linux/moduleloader.h>
 #include <linux/bpf.h>
+#include <linux/btf.h>
+#include <linux/mm.h>
 #include <linux/frame.h>
 
 #include <asm/unaligned.h>
@@ -1313,6 +1315,9 @@ static void bpf_prog_free_deferred(struct work_struct *work)
 	struct bpf_prog_aux *aux;
 
 	aux = container_of(work, struct bpf_prog_aux, work);
+	btf_put(aux->btf);
+	kvfree(aux->func_info);
+	kvfree(aux->linfo);
 	bpf_prog_free_id(aux->prog);
 	bpf_jit_free(aux->prog);
 }
