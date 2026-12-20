@@ -713,14 +713,19 @@ ctnetlink_conntrack_event(unsigned int events, struct nf_ct_event *item)
 	if (ctnetlink_dump_id(skb, ct) < 0)
 		goto nla_put_failure;
 
-	if (ctnetlink_dump_status(skb, ct) < 0)
-		goto nla_put_failure;
-
 	if (events & (1 << IPCT_DESTROY)) {
+		/* Set IPS_DYING only in CTA_STATUS payload to preserve
+		 * Linux 4.4 ecache delivery and retransmit conditions.
+		 */
+		if (nla_put_be32(skb, CTA_STATUS,
+				 htonl(ct->status | IPS_DYING)))
+			goto nla_put_failure;
 		if (ctnetlink_dump_acct(skb, ct, type) < 0 ||
 		    ctnetlink_dump_timestamp(skb, ct) < 0)
 			goto nla_put_failure;
 	} else {
+		if (ctnetlink_dump_status(skb, ct) < 0)
+			goto nla_put_failure;
 		if (ctnetlink_dump_timeout(skb, ct) < 0)
 			goto nla_put_failure;
 
