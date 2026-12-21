@@ -3567,6 +3567,7 @@ static int tcp_ack(struct sock *sk, const struct sk_buff *skb, int flag)
 	u32 prior_snd_una = tp->snd_una;
 	u32 prior_delivered = tp->delivered;
 	u32 prior_lost = tp->lost;
+	u32 prior_in_flight = tcp_packets_in_flight(tp);
 	u32 ack_seq = TCP_SKB_CB(skb)->seq;
 	u32 ack = TCP_SKB_CB(skb)->ack_seq;
 	bool is_dupack = false;
@@ -3677,14 +3678,17 @@ static int tcp_ack(struct sock *sk, const struct sk_buff *skb, int flag)
 	if (tp->tlp_high_seq)
 		tcp_process_tlp_ack(sk, ack, flag);
 
+	rs.prior_in_flight = prior_in_flight;
 	tcp_rate_gen(sk, tp->delivered - prior_delivered,
 		     tp->lost - prior_lost, flag & FLAG_SACK_RENEGING, &rs);
 
 	/* Advance cwnd if state allows */
 	if (icsk->icsk_ca_ops->cong_control) {
 		icsk->icsk_ca_ops->cong_control(sk, &rs);
-	} else if (tcp_may_raise_cwnd(sk, flag)) {
-		tcp_cong_avoid(sk, ack, acked);
+	} else {
+		if (tcp_may_raise_cwnd(sk, flag))
+			tcp_cong_avoid(sk, ack, acked);
+		tcp_update_pacing_rate(sk);
 	}
 
 	if ((flag & FLAG_FORWARD_PROGRESS) || !(flag & FLAG_NOT_DUP)) {
@@ -3695,7 +3699,6 @@ static int tcp_ack(struct sock *sk, const struct sk_buff *skb, int flag)
 
 	if (icsk->icsk_pending == ICSK_TIME_RETRANS)
 		tcp_schedule_loss_probe(sk);
-	tcp_update_pacing_rate(sk);
 	return 1;
 
 no_queue:
@@ -6056,7 +6059,8 @@ int tcp_rcv_state_process(struct sock *sk, struct sk_buff *skb)
 		} else
 			tcp_init_metrics(sk);
 
-		tcp_update_pacing_rate(sk);
+		if (!icsk->icsk_ca_ops->cong_control)
+			tcp_update_pacing_rate(sk);
 
 		/* Prevent spurious tcp_cwnd_restart() on first data packet */
 		tp->lsndtime = tcp_time_stamp;
