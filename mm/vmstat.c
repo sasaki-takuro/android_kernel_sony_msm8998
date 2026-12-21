@@ -1327,18 +1327,61 @@ enum writeback_stat_item {
 	NR_VM_WRITEBACK_STAT_ITEMS,
 };
 
+#ifdef CONFIG_VM_EVENT_COUNTERS
+enum vmstat_compat_item {
+	VMSTAT_COMPAT_PGREFILL,
+	VMSTAT_COMPAT_PGSCAN_KSWAPD,
+	VMSTAT_COMPAT_PGSCAN_DIRECT,
+	NR_VMSTAT_COMPAT_ITEMS,
+};
+
+static const char * const vmstat_compat_text[NR_VMSTAT_COMPAT_ITEMS] = {
+	[VMSTAT_COMPAT_PGREFILL]	= "pgrefill",
+	[VMSTAT_COMPAT_PGSCAN_KSWAPD]	= "pgscan_kswapd",
+	[VMSTAT_COMPAT_PGSCAN_DIRECT]	= "pgscan_direct",
+};
+
+#ifdef CONFIG_ZONE_DMA
+#define VMSTAT_DMA_VAL(v, base)		((v)[base##_DMA])
+#else
+#define VMSTAT_DMA_VAL(v, base)		0UL
+#endif
+
+#ifdef CONFIG_ZONE_DMA32
+#define VMSTAT_DMA32_VAL(v, base)	((v)[base##_DMA32])
+#else
+#define VMSTAT_DMA32_VAL(v, base)	0UL
+#endif
+
+#ifdef CONFIG_HIGHMEM
+#define VMSTAT_HIGHMEM_VAL(v, base)	((v)[base##_HIGH])
+#else
+#define VMSTAT_HIGHMEM_VAL(v, base)	0UL
+#endif
+
+#define VMSTAT_SUM_ZONES(v, base) \
+	(VMSTAT_DMA_VAL(v, base) + VMSTAT_DMA32_VAL(v, base) + \
+	 (v)[base##_NORMAL] + VMSTAT_HIGHMEM_VAL(v, base) + \
+	 (v)[base##_MOVABLE])
+
+#define VMSTAT_TOTAL_ITEMS (ARRAY_SIZE(vmstat_text) + NR_VMSTAT_COMPAT_ITEMS)
+#else
+#define VMSTAT_TOTAL_ITEMS ARRAY_SIZE(vmstat_text)
+#endif
+
 static void *vmstat_start(struct seq_file *m, loff_t *pos)
 {
 	unsigned long *v;
 	int i, stat_items_size;
 
-	if (*pos >= ARRAY_SIZE(vmstat_text))
+	if (*pos >= VMSTAT_TOTAL_ITEMS)
 		return NULL;
 	stat_items_size = NR_VM_ZONE_STAT_ITEMS * sizeof(unsigned long) +
 			  NR_VM_WRITEBACK_STAT_ITEMS * sizeof(unsigned long);
 
 #ifdef CONFIG_VM_EVENT_COUNTERS
-	stat_items_size += sizeof(struct vm_event_state);
+	stat_items_size += sizeof(struct vm_event_state) +
+			   NR_VMSTAT_COMPAT_ITEMS * sizeof(unsigned long);
 #endif
 
 	v = kmalloc(stat_items_size, GFP_KERNEL);
@@ -1357,6 +1400,12 @@ static void *vmstat_start(struct seq_file *m, loff_t *pos)
 	all_vm_events(v);
 	v[PGPGIN] /= 2;		/* sectors -> kbytes */
 	v[PGPGOUT] /= 2;
+	v[NR_VM_EVENT_ITEMS + VMSTAT_COMPAT_PGREFILL] =
+		VMSTAT_SUM_ZONES(v, PGREFILL);
+	v[NR_VM_EVENT_ITEMS + VMSTAT_COMPAT_PGSCAN_KSWAPD] =
+		VMSTAT_SUM_ZONES(v, PGSCAN_KSWAPD);
+	v[NR_VM_EVENT_ITEMS + VMSTAT_COMPAT_PGSCAN_DIRECT] =
+		VMSTAT_SUM_ZONES(v, PGSCAN_DIRECT);
 #endif
 	return (unsigned long *)m->private + *pos;
 }
@@ -1364,7 +1413,7 @@ static void *vmstat_start(struct seq_file *m, loff_t *pos)
 static void *vmstat_next(struct seq_file *m, void *arg, loff_t *pos)
 {
 	(*pos)++;
-	if (*pos >= ARRAY_SIZE(vmstat_text))
+	if (*pos >= VMSTAT_TOTAL_ITEMS)
 		return NULL;
 	return (unsigned long *)m->private + *pos;
 }
@@ -1373,8 +1422,16 @@ static int vmstat_show(struct seq_file *m, void *arg)
 {
 	unsigned long *l = arg;
 	unsigned long off = l - (unsigned long *)m->private;
+	const char *name;
 
-	seq_puts(m, vmstat_text[off]);
+#ifdef CONFIG_VM_EVENT_COUNTERS
+	if (off >= ARRAY_SIZE(vmstat_text))
+		name = vmstat_compat_text[off - ARRAY_SIZE(vmstat_text)];
+	else
+#endif
+		name = vmstat_text[off];
+
+	seq_puts(m, name);
 	seq_put_decimal_ull(m, " ", *l);
 	seq_putc(m, '\n');
 	return 0;
