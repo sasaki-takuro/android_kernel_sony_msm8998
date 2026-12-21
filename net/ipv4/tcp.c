@@ -2753,13 +2753,7 @@ void tcp_get_info(struct sock *sk, struct tcp_info *info)
 	rate64 = rate != ~0U ? rate : ~0ULL;
 	put_unaligned(rate64, &info->tcpi_max_pacing_rate);
 
-	/* Expose reference count for socket */
-	if (sk->sk_socket) {
-		struct file *filep = sk->sk_socket->file;
-
-		if (filep)
-			info->tcpi_count = file_count(filep);
-	}
+	info->tcpi_delivery_rate_app_limited = tp->rate_app_limited;
 
 	do {
 		start = u64_stats_fetch_begin_irq(&tp->syncp);
