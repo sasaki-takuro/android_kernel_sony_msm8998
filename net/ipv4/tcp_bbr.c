@@ -89,6 +89,26 @@ static u64 bbr_rate_bytes_per_sec(struct sock *sk, u64 rate, int gain)
 	return rate >> BW_SCALE;
 }
 
+static void bbr_init_pacing_rate_from_rtt(struct sock *sk)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	struct bbr *bbr = inet_csk_ca(sk);
+	u64 bw;
+	u32 rtt_us;
+
+	if (tp->srtt_us) {		/* any RTT sample yet? */
+		rtt_us = max(tp->srtt_us >> 3, 1U);
+		bbr->has_seen_rtt = 1;
+	} else {			 /* no RTT sample yet */
+		rtt_us = USEC_PER_MSEC;	 /* use nominal default RTT */
+	}
+	bw = (u64)tp->snd_cwnd * BW_UNIT;
+	do_div(bw, rtt_us);
+	WRITE_ONCE(sk->sk_pacing_rate,
+		   min_t(u64, bbr_rate_bytes_per_sec(sk, bw, bbr_high_gain),
+			 sk->sk_max_pacing_rate));
+}
+
 static void bbr_set_pacing_rate(struct sock *sk, u32 bw, int gain)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
@@ -96,16 +116,11 @@ static void bbr_set_pacing_rate(struct sock *sk, u32 bw, int gain)
 	u64 rate = bw;
 
 	rate = bbr_rate_bytes_per_sec(sk, rate, gain);
+	if (unlikely(!bbr->has_seen_rtt && tp->srtt_us))
+		bbr_init_pacing_rate_from_rtt(sk);
 	rate = min_t(u64, rate, sk->sk_max_pacing_rate);
 	if (bbr->mode != BBR_STARTUP || rate > sk->sk_pacing_rate)
-		sk->sk_pacing_rate = rate;
-	if (!sk->sk_pacing_rate && tp->srtt_us) {
-		u64 init_rate = (u64)tp->snd_cwnd * USEC_PER_SEC *
-				tcp_mss_to_mtu(sk, tp->mss_cache);
-		do_div(init_rate, (tp->srtt_us >> 3) ? : 1);
-		sk->sk_pacing_rate = min_t(u64, init_rate,
-					   sk->sk_max_pacing_rate);
-	}
+		WRITE_ONCE(sk->sk_pacing_rate, rate);
 }
 
 static u32 bbr_min_tso_segs(struct sock *sk)
@@ -481,7 +496,7 @@ static void bbr_init(struct sock *sk)
 	bbr->restore_cwnd = 0;
 	bbr->idle_restart = 0;
 
-	bbr_set_pacing_rate(sk, 0, BBR_UNIT);
+	bbr_init_pacing_rate_from_rtt(sk);
 }
 
 static u32 bbr_undo_cwnd(struct sock *sk)
