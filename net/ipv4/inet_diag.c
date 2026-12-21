@@ -103,7 +103,7 @@ static size_t inet_sk_attr_size(void)
 		+ nla_total_size(sizeof(struct inet_diag_msg))
 		+ nla_total_size(SK_MEMINFO_VARS * sizeof(u32))
 		+ nla_total_size(TCP_CA_NAME_MAX)
-		+ nla_total_size(sizeof(struct tcpvegas_info))
+		+ nla_total_size(sizeof(union tcp_cc_info))
 		+ 64;
 }
 
