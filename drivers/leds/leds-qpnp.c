@@ -3405,7 +3405,7 @@ static ssize_t rgbcommon_sync_state_store(struct device *dev,
 	}
 
 	if (rgb_sync->sync_state == state) {
-		dev_err(dev, "%s do nothing. same state", __func__);
+		dev_dbg(dev, "%s do nothing. same state", __func__);
 		return count;
 	} else if ((rgb_sync->sync_state == RGBSYNC_STATE_BLINKING)
 			|| ((rgb_sync->sync_state == RGBSYNC_STATE_NOT_BLINK)
