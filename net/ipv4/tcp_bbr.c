@@ -517,12 +517,10 @@ static u32 bbr_ssthresh(struct sock *sk)
 static size_t bbr_get_info(struct sock *sk, u32 ext, int *attr,
 			   union tcp_cc_info *info)
 {
-	if (ext & (1 << (INET_DIAG_BBRINFO - 1))) {
+	if (ext & (1 << (INET_DIAG_BBRINFO - 1)) ||
+	    ext & (1 << (INET_DIAG_VEGASINFO - 1))) {
 		struct bbr *bbr = inet_csk_ca(sk);
-		u64 bw = bbr_bw(sk);
-
-		bw = bw * tcp_mss_to_mtu(sk, tcp_sk(sk)->mss_cache);
-		bw >>= BW_SCALE;
+		u64 bw = bbr_rate_bytes_per_sec(sk, bbr_bw(sk), BBR_UNIT);
 
 		memset(&info->bbr, 0, sizeof(info->bbr));
 		info->bbr.bbr_bw_lo		= (u32)bw;
