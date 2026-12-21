@@ -118,6 +118,7 @@ static void group_init(struct psi_group *group)
 	mutex_init(&group->trigger_lock);
 	for (cpu = 0; cpu < NR_PSI_STATES - 1; cpu++)
 		INIT_LIST_HEAD(&group->triggers[cpu]);
+	group->polling_next_update = ULLONG_MAX;
 	setup_timer(&group->poll_timer, poll_timer_fn, (unsigned long)group);
 	init_waitqueue_head(&group->poll_wait);
 }
@@ -370,6 +371,12 @@ static void psi_poll_work(struct psi_group *group)
 
 	mutex_lock(&group->trigger_lock);
 
+	if (!group->poll_states || !group->poll_min_period) {
+		group->polling_next_update = ULLONG_MAX;
+		atomic_set(&group->poll_scheduled, 0);
+		goto out;
+	}
+
 	now = sched_clock();
 
 	collect_percpu_times(group, PSI_POLL, &changed_states);
@@ -380,11 +387,31 @@ static void psi_poll_work(struct psi_group *group)
 	}
 
 	if (now > group->polling_until) {
+		u32 active_states = 0;
+		int cpu;
+
 		group->polling_next_update = ULLONG_MAX;
-		goto out;
+		atomic_set(&group->poll_scheduled, 0);
+		/* Pair with atomic_xchg() in psi_group_change(). */
+		smp_mb();
+
+		collect_percpu_times(group, PSI_POLL, &changed_states);
+		for_each_possible_cpu(cpu)
+			active_states |= READ_ONCE(
+				per_cpu_ptr(group->pcpu, cpu)->state_mask);
+
+		if (((changed_states | active_states) & group->poll_states) &&
+		    !atomic_xchg(&group->poll_scheduled, 1)) {
+			now = sched_clock();
+			group->polling_until = now +
+				group->poll_min_period * 10;
+		} else {
+			goto out;
+		}
 	}
 
-	if (now >= group->polling_next_update)
+	if (group->polling_next_update == ULLONG_MAX ||
+	    now >= group->polling_next_update)
 		group->polling_next_update = update_triggers(group, now);
 
 	{
@@ -402,8 +429,11 @@ static void psi_poll_work(struct psi_group *group)
 		}
 	}
 
-	mod_timer(&group->poll_timer, jiffies + nsecs_to_jiffies(
-			group->polling_next_update - now) + 1);
+	if (group->polling_next_update > now)
+		mod_timer(&group->poll_timer, jiffies + nsecs_to_jiffies(
+				group->polling_next_update - now) + 1);
+	else
+		mod_timer(&group->poll_timer, jiffies + 1);
 
 out:
 	mutex_unlock(&group->trigger_lock);
@@ -422,7 +452,6 @@ static int psi_poll_worker(void *data)
 		if (kthread_should_stop())
 			break;
 
-		atomic_set(&group->poll_scheduled, 0);
 		psi_poll_work(group);
 	}
 	return 0;
@@ -494,7 +523,7 @@ static void psi_group_change(struct psi_group *group, int cpu,
 
 	write_seqcount_end(&groupc->seq);
 
-	if (state_mask & group->poll_states) {
+	if (state_mask & READ_ONCE(group->poll_states)) {
 		unsigned long flags;
 
 		if (wake_clock && !atomic_xchg(&group->poll_scheduled, 1)) {
@@ -657,7 +686,7 @@ void psi_task_switch(struct task_struct *prev, struct task_struct *next,
 		next->psi_flags |= TSK_ONCPU;
 
 		while ((group = iterate_groups(next, &iter))) {
-			bool wake_clock = !(next->psi_flags & group->poll_states);
+			bool wake_clock = (next != rcu_access_pointer(group->poll_task));
 
 			psi_group_change(group, cpu, 0, TSK_ONCPU, wake_clock);
 		}
@@ -894,9 +923,13 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group,
 			mutex_unlock(&group->trigger_lock);
 			return ERR_CAST(task);
 		}
+		group->polling_until = 0;
+		group->polling_next_update = ULLONG_MAX;
+		del_timer_sync(&group->poll_timer);
+		atomic_set(&group->poll_scheduled, 0);
 		atomic_set(&group->poll_wakeup, 0);
-		wake_up_process(task);
 		rcu_assign_pointer(group->poll_task, task);
+		wake_up_process(task);
 	}
 
 	list_add(&t->node, &group->triggers[state]);
@@ -937,11 +970,13 @@ static void psi_trigger_destroy(struct kref *ref)
 
 	if (!group->poll_states) {
 		group->polling_until = 0;
+		group->polling_next_update = ULLONG_MAX;
 		task_to_destroy = rcu_dereference_protected(
 				group->poll_task,
 				lockdep_is_held(&group->trigger_lock));
 		rcu_assign_pointer(group->poll_task, NULL);
 		del_timer_sync(&group->poll_timer);
+		atomic_set(&group->poll_scheduled, 0);
 	}
 
 	mutex_unlock(&group->trigger_lock);
