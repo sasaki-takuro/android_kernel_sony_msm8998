@@ -402,7 +402,7 @@ static void psi_poll_work(struct psi_group *group)
 		}
 	}
 
-	mod_timer(&group->poll_timer, nsecs_to_jiffies(
+	mod_timer(&group->poll_timer, jiffies + nsecs_to_jiffies(
 			group->polling_next_update - now) + 1);
 
 out:
