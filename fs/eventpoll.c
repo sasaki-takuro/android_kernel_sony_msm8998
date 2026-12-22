@@ -2169,7 +2169,7 @@ SYSCALL_DEFINE6(epoll_pwait2, int, epfd, struct epoll_event __user *, events,
 COMPAT_SYSCALL_DEFINE6(epoll_pwait2, int, epfd,
 			struct epoll_event __user *, events,
 			int, maxevents,
-			const struct compat_timespec __user *, timeout,
+			const struct timespec __user *, timeout,
 			const compat_sigset_t __user *, sigmask,
 			compat_size_t, sigsetsize)
 {
@@ -2179,8 +2179,10 @@ COMPAT_SYSCALL_DEFINE6(epoll_pwait2, int, epfd,
 	long err;
 
 	if (timeout) {
-		if (compat_get_timespec(&to, timeout))
+		if (copy_from_user(&to, timeout, sizeof(to)))
 			return -EFAULT;
+		if (!timespec_valid(&to))
+			return -EINVAL;
 		to_ptr = &to;
 	}
 
