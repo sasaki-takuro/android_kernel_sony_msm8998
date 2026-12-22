@@ -308,7 +308,8 @@ static void psi_avgs_work(struct work_struct *work)
 	}
 }
 
-static u64 window_update(struct psi_trigger *t, u64 now, u64 total)
+static u64 window_update(struct psi_trigger *t, u64 now, u64 total,
+			 u64 prev_total)
 {
 	u64 elapsed;
 	u64 growth;
@@ -317,6 +318,11 @@ static u64 window_update(struct psi_trigger *t, u64 now, u64 total)
 	growth = total - t->win_time;
 
 	if (elapsed >= t->win_size) {
+		if (elapsed >= 2 * t->win_size) {
+			u64 base = max(t->win_time, prev_total);
+
+			growth = total > base ? total - base : 0;
+		}
 		t->win_start = now;
 		t->win_time = total;
 		return growth;
@@ -333,17 +339,27 @@ static u64 update_triggers(struct psi_group *group, u64 now)
 	int s;
 
 	for (s = 0; s < NR_PSI_STATES - 1; s++) {
+		u64 prev_total;
+
 		if (!group->nr_triggers[s])
 			continue;
 
-		if (total[s] == group->polling_total[s])
+		prev_total = group->polling_total[s];
+		if (total[s] == prev_total) {
+			list_for_each_entry(t, &group->triggers[s], node) {
+				if (now - t->win_start >= t->win_size) {
+					t->win_start = now;
+					t->win_time = total[s];
+				}
+			}
 			continue;
+		}
 		new_stall = true;
 
 		list_for_each_entry(t, &group->triggers[s], node) {
 			u64 growth;
 
-			growth = window_update(t, now, total[s]);
+			growth = window_update(t, now, total[s], prev_total);
 			if (growth < t->threshold)
 				continue;
 
@@ -885,7 +901,7 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group,
 	else
 		return ERR_PTR(-EINVAL);
 
-	if (state >= PSI_NONIDLE)
+	if (state >= PSI_NONIDLE || state == PSI_CPU_FULL)
 		return ERR_PTR(-EINVAL);
 
 	if (win_size_us < 50000 || win_size_us > 10000000)
@@ -932,6 +948,8 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group,
 		wake_up_process(task);
 	}
 
+	if (!group->nr_triggers[state])
+		group->polling_total[state] = t->win_time;
 	list_add(&t->node, &group->triggers[state]);
 	group->poll_min_period = min(group->poll_min_period ? : ULLONG_MAX,
 		div_u64(t->win_size, 10));
