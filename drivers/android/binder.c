@@ -4189,7 +4189,7 @@ retry:
 			e->cmd = BR_OK;
 			ptr += sizeof(uint32_t);
 
-			binder_stat_br(proc, thread, e->cmd);
+			binder_stat_br(proc, thread, cmd);
 		} break;
 		case BINDER_WORK_TRANSACTION_COMPLETE:
 		case BINDER_WORK_TRANSACTION_PENDING:
@@ -5015,6 +5015,8 @@ static int binder_ioctl_get_frozen_info(struct binder_frozen_status_info *info)
 			binder_inner_proc_lock(target_proc);
 			info->sync_recv |= target_proc->sync_recv;
 			info->async_recv |= target_proc->async_recv;
+			info->sync_recv |=
+				binder_txns_pending_ilocked(target_proc) << 1;
 			binder_inner_proc_unlock(target_proc);
 			found = true;
 		}
