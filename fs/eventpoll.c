@@ -2116,6 +2116,8 @@ static int do_epoll_pwait2(int epfd, struct epoll_event __user *events,
 			return -EINVAL;
 		if (to->tv_sec == 0 && to->tv_nsec == 0) {
 			timeout_ms = 0;
+		} else if (to->tv_sec > INT_MAX / MSEC_PER_SEC) {
+			timeout_ms = INT_MAX;
 		} else {
 			s64 ms = (s64)to->tv_sec * MSEC_PER_SEC +
 				 DIV_ROUND_UP(to->tv_nsec, NSEC_PER_MSEC);
