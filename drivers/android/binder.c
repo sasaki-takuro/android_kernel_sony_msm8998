@@ -52,6 +52,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <asm/cacheflush.h>
+#include <linux/capability.h>
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/freezer.h>
@@ -5026,7 +5027,8 @@ static int binder_ioctl_freeze(struct binder_freeze_info *info,
 	return ret;
 }
 
-static int binder_ioctl_get_frozen_info(struct binder_frozen_status_info *info)
+static int binder_ioctl_get_frozen_info(struct binder_proc *proc,
+					struct binder_frozen_status_info *info)
 {
 	struct binder_proc *target_proc;
 	bool found = false;
@@ -5036,7 +5038,8 @@ static int binder_ioctl_get_frozen_info(struct binder_frozen_status_info *info)
 
 	mutex_lock(&binder_procs_lock);
 	hlist_for_each_entry(target_proc, &binder_procs, proc_node) {
-		if (target_proc->pid == info->pid) {
+		if (target_proc->pid == info->pid &&
+		    target_proc->context == proc->context) {
 			binder_inner_proc_lock(target_proc);
 			info->sync_recv |= target_proc->sync_recv;
 			info->async_recv |= target_proc->async_recv;
@@ -5174,6 +5177,12 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		struct binder_proc **target_procs = NULL, *target_proc;
 		int target_procs_count = 0, i = 0;
 
+		if (!capable(CAP_SYS_PTRACE) &&
+		    !ns_capable_noaudit(&init_user_ns, CAP_SYS_ADMIN)) {
+			ret = -EPERM;
+			goto err;
+		}
+
 		if (copy_from_user(&info, ubuf, sizeof(info))) {
 			ret = -EFAULT;
 			goto err;
@@ -5181,7 +5190,8 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 		mutex_lock(&binder_procs_lock);
 		hlist_for_each_entry(target_proc, &binder_procs, proc_node) {
-			if (target_proc->pid == info.pid)
+			if (target_proc->pid == info.pid &&
+			    target_proc->context == proc->context)
 				target_procs_count++;
 		}
 
@@ -5201,7 +5211,8 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		}
 
 		hlist_for_each_entry(target_proc, &binder_procs, proc_node) {
-			if (target_proc->pid == info.pid) {
+			if (target_proc->pid == info.pid &&
+			    target_proc->context == proc->context) {
 				atomic_inc(&target_proc->tmp_ref);
 				target_procs[i++] = target_proc;
 			}
@@ -5228,12 +5239,18 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case BINDER_GET_FROZEN_INFO: {
 		struct binder_frozen_status_info info;
 
+		if (!capable(CAP_SYS_PTRACE) &&
+		    !ns_capable_noaudit(&init_user_ns, CAP_SYS_ADMIN)) {
+			ret = -EPERM;
+			goto err;
+		}
+
 		if (copy_from_user(&info, ubuf, sizeof(info))) {
 			ret = -EFAULT;
 			goto err;
 		}
 
-		ret = binder_ioctl_get_frozen_info(&info);
+		ret = binder_ioctl_get_frozen_info(proc, &info);
 		if (ret < 0)
 			goto err;
 
