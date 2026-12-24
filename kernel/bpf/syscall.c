@@ -360,8 +360,9 @@ int bpf_get_file_flag(int flags)
 static int map_create(union bpf_attr *attr)
 {
 	struct bpf_map *map;
+	struct file *file;
 	int f_flags;
-	int err;
+	int err, fd;
 
 	err = CHECK_ATTR(BPF_MAP_CREATE);
 	if (err)
@@ -395,18 +396,33 @@ static int map_create(union bpf_attr *attr)
 	if (err)
 		goto free_map_sec;
 
-	err = bpf_map_alloc_id(map);
-	if (err)
+	err = security_bpf_map(map, OPEN_FMODE(f_flags));
+	if (err < 0)
 		goto free_map;
 
-	err = bpf_map_new_fd(map, f_flags);
-	if (err < 0) {
-		bpf_map_free_id(map);
-		/* failed to allocate fd */
+	fd = get_unused_fd_flags(f_flags | O_CLOEXEC);
+	if (fd < 0) {
+		err = fd;
 		goto free_map;
 	}
 
-	return err;
+	file = anon_inode_getfile("bpf-map", &bpf_map_fops, map,
+				  f_flags | O_CLOEXEC);
+	if (IS_ERR(file)) {
+		put_unused_fd(fd);
+		err = PTR_ERR(file);
+		goto free_map;
+	}
+
+	err = bpf_map_alloc_id(map);
+	if (err) {
+		put_unused_fd(fd);
+		fput(file);
+		return err;
+	}
+
+	fd_install(fd, file);
+	return fd;
 
 free_map:
 	bpf_map_uncharge_memlock(map);
@@ -996,7 +1012,8 @@ static int bpf_prog_load(union bpf_attr *attr)
 {
 	enum bpf_prog_type type = attr->prog_type;
 	struct bpf_prog *prog;
-	int err;
+	struct file *file;
+	int err, fd;
 	char license[128];
 	bool is_gpl;
 
@@ -1073,18 +1090,33 @@ static int bpf_prog_load(union bpf_attr *attr)
 	if (err < 0)
 		goto free_used_maps;
 
-	err = bpf_prog_alloc_id(prog);
+	err = security_bpf_prog(prog);
 	if (err < 0)
 		goto free_used_maps;
 
-	err = bpf_prog_new_fd(prog);
-	if (err < 0) {
-		/* failed to allocate fd */
-		bpf_prog_free_id(prog);
+	fd = get_unused_fd_flags(O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		err = fd;
 		goto free_used_maps;
 	}
 
-	return err;
+	file = anon_inode_getfile("bpf-prog", &bpf_prog_fops, prog,
+				  O_RDWR | O_CLOEXEC);
+	if (IS_ERR(file)) {
+		put_unused_fd(fd);
+		err = PTR_ERR(file);
+		goto free_used_maps;
+	}
+
+	err = bpf_prog_alloc_id(prog);
+	if (err < 0) {
+		put_unused_fd(fd);
+		fput(file);
+		return err;
+	}
+
+	fd_install(fd, file);
+	return fd;
 
 free_used_maps:
 	free_used_maps(prog->aux);
