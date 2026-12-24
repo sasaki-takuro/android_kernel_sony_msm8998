@@ -2092,6 +2092,9 @@ static bool do_signal_stop(int signr)
 		if (task_participate_group_stop(current))
 			notify = CLD_STOPPED;
 
+		if (unlikely(cgroup_task_frozen(current)))
+			cgroup_leave_frozen(true);
+
 		__set_current_state(TASK_STOPPED);
 		spin_unlock_irq(&current->sighand->siglock);
 
@@ -2420,6 +2423,8 @@ relock:
 
 	fatal:
 		spin_unlock_irq(&sighand->siglock);
+		if (unlikely(cgroup_task_frozen(current)))
+			cgroup_leave_frozen(true);
 
 		/*
 		 * Anything else is fatal, maybe with a core dump.
@@ -2448,6 +2453,8 @@ relock:
 		/* NOTREACHED */
 	}
 	spin_unlock_irq(&sighand->siglock);
+	if (unlikely(cgroup_task_frozen(current)))
+		cgroup_leave_frozen(true);
 
 	ksig->sig = signr;
 	return ksig->sig > 0;
