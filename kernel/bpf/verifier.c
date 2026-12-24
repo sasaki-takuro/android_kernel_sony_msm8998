@@ -667,6 +667,10 @@ static int check_map_arg_boundary(struct bpf_verifier_env *env, u32 regno,
 	struct bpf_reg_state *reg = &state->regs[regno];
 	int off = 0, err;
 
+	if (reg->map_ptr->map_flags & BPF_F_WRONLY_PROG) {
+		verbose("read from map forbidden\n");
+		return -EACCES;
+	}
 	if (size < 0 || (size == 0 && !zero_size_allowed)) {
 		verbose("invalid access to map value, size=%d\n", size);
 		return -EACCES;
@@ -840,6 +844,16 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 
 	if (reg->type == PTR_TO_MAP_VALUE ||
 	    reg->type == PTR_TO_MAP_VALUE_ADJ) {
+		if (t == BPF_WRITE &&
+		    (reg->map_ptr->map_flags & BPF_F_RDONLY_PROG)) {
+			verbose("write into map forbidden\n");
+			return -EACCES;
+		}
+		if (t == BPF_READ &&
+		    (reg->map_ptr->map_flags & BPF_F_WRONLY_PROG)) {
+			verbose("read from map forbidden\n");
+			return -EACCES;
+		}
 		if (t == BPF_WRITE && value_regno >= 0 &&
 		    is_pointer_value(env, value_regno)) {
 			verbose("R%d leaks addr into map\n", value_regno);
@@ -1288,6 +1302,31 @@ static int check_map_func_compatibility(struct bpf_map *map, int func_id)
 	case BPF_FUNC_skb_under_cgroup:
 		if (map->map_type != BPF_MAP_TYPE_CGROUP_ARRAY)
 			goto error;
+		break;
+	default:
+		break;
+	}
+
+	switch (func_id) {
+	case BPF_FUNC_map_update_elem:
+	case BPF_FUNC_map_delete_elem:
+	case BPF_FUNC_get_stackid:
+	case BPF_FUNC_perf_event_output:
+	case BPF_FUNC_ringbuf_output:
+	case BPF_FUNC_ringbuf_reserve:
+		if (map->map_flags & BPF_F_RDONLY_PROG) {
+			verbose("write into map forbidden\n");
+			return -EACCES;
+		}
+		break;
+	case BPF_FUNC_perf_event_read:
+	case BPF_FUNC_tail_call:
+	case BPF_FUNC_current_task_under_cgroup:
+	case BPF_FUNC_skb_under_cgroup:
+		if (map->map_flags & BPF_F_WRONLY_PROG) {
+			verbose("read from map forbidden\n");
+			return -EACCES;
+		}
 		break;
 	default:
 		break;
