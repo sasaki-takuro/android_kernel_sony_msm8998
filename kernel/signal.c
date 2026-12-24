@@ -2318,12 +2318,13 @@ relock:
 			goto relock;
 
 		if (unlikely(current->jobctl & JOBCTL_TRAP_MASK)) {
-			if (current->jobctl & JOBCTL_TRAP_FREEZE) {
-				do_freezer_trap();
-			} else {
-				do_jobctl_trap();
-				spin_unlock_irq(&sighand->siglock);
-			}
+			do_jobctl_trap();
+			spin_unlock_irq(&sighand->siglock);
+			goto relock;
+		}
+
+		if (unlikely(current->jobctl & JOBCTL_TRAP_FREEZE)) {
+			do_freezer_trap();
 			goto relock;
 		}
 
