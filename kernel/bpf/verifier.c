@@ -1208,13 +1208,12 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 			err = check_stack_boundary(env, regno - 1, reg->imm,
 						   zero_size_allowed, meta);
 	} else if (arg_type == ARG_CONST_ALLOC_SIZE_OR_ZERO) {
-		if (reg->imm < 0) {
-			verbose("R%d min value is negative, either use unsigned or 'var &= const'\n",
-				regno);
+		if (reg->imm < 0 || reg->imm > (UINT_MAX / 4)) {
+			verbose("R%d invalid alloc size %lld\n", regno, reg->imm);
 			return -EACCES;
 		}
-		meta->msize_max_value = reg->max_value;
-		meta->msize_smax_value_neg = reg->min_value < 0;
+		meta->msize_max_value = reg->imm;
+		meta->msize_smax_value_neg = false;
 	}
 
 	return err;
@@ -1337,6 +1336,37 @@ static void clear_all_pkt_pointers(struct bpf_verifier_env *env)
 	}
 }
 
+static int acquire_reference_state(struct bpf_verifier_env *env)
+{
+	struct bpf_verifier_state *state = &env->cur_state;
+	int id;
+
+	if (state->nr_acquired_refs >= MAX_BPF_REFS) {
+		verbose("too many acquired references\n");
+		return -E2BIG;
+	}
+
+	id = ++env->id_gen;
+	state->acquired_refs[state->nr_acquired_refs++] = id;
+	return id;
+}
+
+static int release_reference_state(struct bpf_verifier_state *state, u32 id)
+{
+	u32 i;
+
+	for (i = 0; i < state->nr_acquired_refs; i++) {
+		if (state->acquired_refs[i] == id) {
+			state->nr_acquired_refs--;
+			state->acquired_refs[i] =
+				state->acquired_refs[state->nr_acquired_refs];
+			state->acquired_refs[state->nr_acquired_refs] = 0;
+			return 0;
+		}
+	}
+	return -EINVAL;
+}
+
 static int check_call(struct bpf_verifier_env *env, int func_id, int insn_idx)
 {
 	struct bpf_verifier_state *state = &env->cur_state;
@@ -1416,10 +1446,18 @@ static int check_call(struct bpf_verifier_env *env, int func_id, int insn_idx)
 
 	if (meta.release_regno) {
 		u32 rel_id = regs[meta.release_regno].id;
-		int j;
+		int j, k;
+
+		err = release_reference_state(&env->cur_state, rel_id);
+		if (err) {
+			verbose("Reference id=%u not found\n", rel_id);
+			return err;
+		}
 
 		for (j = 0; j < MAX_BPF_REG; j++) {
-			if (regs[j].type == PTR_TO_MEM && regs[j].id == rel_id) {
+			if ((regs[j].type == PTR_TO_MEM ||
+			     regs[j].type == PTR_TO_MEM_OR_NULL) &&
+			    regs[j].id == rel_id) {
 				regs[j].type = NOT_INIT;
 				regs[j].id = 0;
 				regs[j].mem_size = 0;
@@ -1429,10 +1467,15 @@ static int check_call(struct bpf_verifier_env *env, int func_id, int insn_idx)
 			if (env->cur_state.stack_slot_type[j] == STACK_SPILL) {
 				struct bpf_reg_state *sreg =
 					&env->cur_state.spilled_regs[j / BPF_REG_SIZE];
-				if (sreg->type == PTR_TO_MEM && sreg->id == rel_id) {
+				if ((sreg->type == PTR_TO_MEM ||
+				     sreg->type == PTR_TO_MEM_OR_NULL) &&
+				    sreg->id == rel_id) {
 					sreg->type = NOT_INIT;
 					sreg->id = 0;
 					sreg->mem_size = 0;
+					for (k = 0; k < BPF_REG_SIZE; k++)
+						env->cur_state.stack_slot_type[j + k] =
+							STACK_INVALID;
 				}
 			}
 		}
@@ -1464,15 +1507,20 @@ static int check_call(struct bpf_verifier_env *env, int func_id, int insn_idx)
 		regs[BPF_REG_0].map_ptr = meta.map_ptr;
 		regs[BPF_REG_0].id = ++env->id_gen;
 	} else if (fn->ret_type == RET_PTR_TO_ALLOC_MEM_OR_NULL) {
+		int id;
+
 		if (meta.msize_smax_value_neg) {
 			verbose("R%d min value is negative, either use unsigned or 'var &= const'\n",
 				BPF_REG_2);
 			return -EACCES;
 		}
+		id = acquire_reference_state(env);
+		if (id < 0)
+			return id;
 		regs[BPF_REG_0].type = PTR_TO_MEM_OR_NULL;
 		regs[BPF_REG_0].max_value = regs[BPF_REG_0].min_value = 0;
 		regs[BPF_REG_0].mem_size = meta.msize_max_value;
-		regs[BPF_REG_0].id = ++env->id_gen;
+		regs[BPF_REG_0].id = id;
 	} else {
 		verbose("unknown return type %d of func %d\n",
 			fn->ret_type, func_id);
@@ -2466,13 +2514,18 @@ static int check_cond_jmp_op(struct bpf_verifier_env *env,
 	    insn->imm == 0 && (opcode == BPF_JEQ || opcode == BPF_JNE) &&
 	    (dst_reg->type == PTR_TO_MAP_VALUE_OR_NULL ||
 	     dst_reg->type == PTR_TO_MEM_OR_NULL)) {
-		enum bpf_reg_type non_null_type =
-			dst_reg->type == PTR_TO_MAP_VALUE_OR_NULL ?
-			PTR_TO_MAP_VALUE : PTR_TO_MEM;
+		bool is_mem = dst_reg->type == PTR_TO_MEM_OR_NULL;
+		u32 ref_id = dst_reg->id;
+		enum bpf_reg_type non_null_type = is_mem ?
+			PTR_TO_MEM : PTR_TO_MAP_VALUE;
 		mark_map_regs(this_branch, insn->dst_reg,
 			      opcode == BPF_JEQ ? non_null_type : UNKNOWN_VALUE);
 		mark_map_regs(other_branch, insn->dst_reg,
 			      opcode == BPF_JEQ ? UNKNOWN_VALUE : non_null_type);
+		if (is_mem && ref_id)
+			release_reference_state(opcode == BPF_JEQ ?
+						other_branch : this_branch,
+						ref_id);
 	} else if (BPF_SRC(insn->code) == BPF_X && opcode == BPF_JGT &&
 		   dst_reg->type == PTR_TO_PACKET &&
 		   regs[insn->src_reg].type == PTR_TO_PACKET_END) {
@@ -2902,6 +2955,12 @@ static bool states_equal(struct bpf_verifier_env *env,
 	struct bpf_reg_state *rold, *rcur;
 	int i;
 
+	if (old->nr_acquired_refs != cur->nr_acquired_refs)
+		return false;
+	for (i = 0; i < (int)old->nr_acquired_refs; i++)
+		if (old->acquired_refs[i] != cur->acquired_refs[i])
+			return false;
+
 	for (i = 0; i < MAX_BPF_REG; i++) {
 		rold = &old->regs[i];
 		rcur = &cur->regs[i];
@@ -2930,11 +2989,6 @@ static bool states_equal(struct bpf_verifier_env *env,
 		if (rold->type == PTR_TO_MAP_VALUE_OR_NULL &&
 		    rcur->type == PTR_TO_MAP_VALUE_OR_NULL &&
 		    rold->map_ptr == rcur->map_ptr)
-			continue;
-
-		if (rold->type == PTR_TO_MEM_OR_NULL &&
-		    rcur->type == PTR_TO_MEM_OR_NULL &&
-		    rold->mem_size == rcur->mem_size)
 			continue;
 
 		if (rold->type == PTR_TO_PACKET && rcur->type == PTR_TO_PACKET &&
@@ -3269,24 +3323,10 @@ static int do_check(struct bpf_verifier_env *env)
 					return -EACCES;
 				}
 
-				{
-					int r;
-
-					for (r = 0; r < MAX_BPF_REG; r++) {
-						if (regs[r].type == PTR_TO_MEM && regs[r].id) {
-							verbose("Unreleased reference id=%d\n", regs[r].id);
-							return -EINVAL;
-						}
-					}
-					for (r = 0; r < MAX_BPF_STACK; r += BPF_REG_SIZE) {
-						if (env->cur_state.stack_slot_type[r] == STACK_SPILL &&
-						    env->cur_state.spilled_regs[r / BPF_REG_SIZE].type == PTR_TO_MEM &&
-						    env->cur_state.spilled_regs[r / BPF_REG_SIZE].id) {
-							verbose("Unreleased reference id=%d\n",
-								env->cur_state.spilled_regs[r / BPF_REG_SIZE].id);
-							return -EINVAL;
-						}
-					}
+				if (env->cur_state.nr_acquired_refs) {
+					verbose("Unreleased reference id=%u\n",
+						env->cur_state.acquired_refs[0]);
+					return -EINVAL;
 				}
 
 process_bpf_exit:
