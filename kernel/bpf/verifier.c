@@ -1192,6 +1192,10 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 			verbose("ARG_CONST_STACK_SIZE cannot be first argument\n");
 			return -EACCES;
 		}
+		if (reg->imm < 0 || reg->imm > INT_MAX) {
+			verbose("R%d invalid stack/mem size %lld\n", regno, reg->imm);
+			return -EACCES;
+		}
 		if (regs[regno - 1].type == PTR_TO_PACKET)
 			err = check_packet_access(env, regno - 1, 0, reg->imm);
 		else if (regs[regno - 1].type == PTR_TO_MAP_VALUE ||
