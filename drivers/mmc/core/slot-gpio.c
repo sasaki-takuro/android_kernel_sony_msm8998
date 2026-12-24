@@ -414,6 +414,9 @@ void mmc_gpio_set_uim2_en(struct mmc_host *host, int value)
 {
 	struct mmc_gpio *ctx = host->slot.handler_priv;
 
+	if (ctx && ctx->uim2_gpio == -EINVAL)
+		return;
+
 	if (!ctx || !gpio_is_valid(ctx->uim2_gpio)) {
 		pr_err("## %s: gpio_set failure: ctx=%p, uim2_gpio=%d\n",
 			mmc_hostname(host), ctx, ctx ? ctx->uim2_gpio : 0);
