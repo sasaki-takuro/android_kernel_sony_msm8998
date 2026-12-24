@@ -3014,6 +3014,7 @@ static bool __is_valid_access(int off, int size, enum bpf_access_type type)
 
 static bool sk_filter_is_valid_access(int off, int size,
 				      enum bpf_access_type type,
+				      const struct bpf_prog *prog,
 				      enum bpf_reg_type *reg_type)
 {
 	switch (off) {
@@ -3038,17 +3039,9 @@ static bool sk_filter_is_valid_access(int off, int size,
 
 static bool sock_filter_is_valid_access(int off, int size,
 					enum bpf_access_type type,
+					const struct bpf_prog *prog,
 					enum bpf_reg_type *reg_type)
 {
-	if (type == BPF_WRITE) {
-		switch (off) {
-		case offsetof(struct bpf_sock, bound_dev_if):
-			break;
-		default:
-			return false;
-		}
-	}
-
 	if (off < 0 || off + size > sizeof(struct bpf_sock))
 		return false;
 
@@ -3056,7 +3049,15 @@ static bool sock_filter_is_valid_access(int off, int size,
 	if (off % size != 0)
 		return false;
 
-	return true;
+	if (size != sizeof(__u32))
+		return false;
+
+	switch (off) {
+	case offsetof(struct bpf_sock, bound_dev_if):
+		return true;
+	default:
+		return false;
+	}
 }
 
 static int tc_cls_act_prologue(struct bpf_insn *insn_buf, bool direct_write,
@@ -3100,6 +3101,7 @@ static int tc_cls_act_prologue(struct bpf_insn *insn_buf, bool direct_write,
 
 static bool tc_cls_act_is_valid_access(int off, int size,
 				       enum bpf_access_type type,
+				       const struct bpf_prog *prog,
 				       enum bpf_reg_type *reg_type)
 {
 	if (type == BPF_WRITE) {
@@ -3143,6 +3145,7 @@ static bool __is_valid_xdp_access(int off, int size,
 
 static bool xdp_is_valid_access(int off, int size,
 				enum bpf_access_type type,
+				const struct bpf_prog *prog,
 				enum bpf_reg_type *reg_type)
 {
 	if (type == BPF_WRITE)
@@ -3494,6 +3497,7 @@ cg_sock_addr_func_proto(enum bpf_func_id func_id)
 
 static bool sock_addr_is_valid_access(int off, int size,
 				      enum bpf_access_type type,
+				      const struct bpf_prog *prog,
 				      enum bpf_reg_type *reg_type)
 {
 	if (off < 0 || off + size > sizeof(struct bpf_sock_addr))
@@ -3510,8 +3514,35 @@ static bool sock_addr_is_valid_access(int off, int size,
 			return false;
 		break;
 	case offsetof(struct bpf_sock_addr, user_ip4):
-	case offsetof(struct bpf_sock_addr, user_port):
+		switch (prog->expected_attach_type) {
+		case BPF_CGROUP_INET4_BIND:
+		case BPF_CGROUP_INET4_CONNECT:
+		case BPF_CGROUP_UDP4_SENDMSG:
+		case BPF_CGROUP_UDP4_RECVMSG:
+			break;
+		default:
+			return false;
+		}
+		if (type == BPF_READ) {
+			if (size != sizeof(__u8) && size != sizeof(__u16) &&
+			    size != sizeof(__u32))
+				return false;
+		} else if (size != sizeof(__u32)) {
+			return false;
+		}
+		break;
 	case offsetof(struct bpf_sock_addr, msg_src_ip4):
+		if (prog->expected_attach_type != BPF_CGROUP_UDP4_SENDMSG)
+			return false;
+		if (type == BPF_READ) {
+			if (size != sizeof(__u8) && size != sizeof(__u16) &&
+			    size != sizeof(__u32))
+				return false;
+		} else if (size != sizeof(__u32)) {
+			return false;
+		}
+		break;
+	case offsetof(struct bpf_sock_addr, user_port):
 		if (type == BPF_READ) {
 			if (size != sizeof(__u8) && size != sizeof(__u16) &&
 			    size != sizeof(__u32))
@@ -3522,8 +3553,15 @@ static bool sock_addr_is_valid_access(int off, int size,
 		break;
 	case offsetof(struct bpf_sock_addr, user_ip6[0]) ...
 	     offsetof(struct bpf_sock_addr, user_ip6[3]):
-	case offsetof(struct bpf_sock_addr, msg_src_ip6[0]) ...
-	     offsetof(struct bpf_sock_addr, msg_src_ip6[3]):
+		switch (prog->expected_attach_type) {
+		case BPF_CGROUP_INET6_BIND:
+		case BPF_CGROUP_INET6_CONNECT:
+		case BPF_CGROUP_UDP6_SENDMSG:
+		case BPF_CGROUP_UDP6_RECVMSG:
+			break;
+		default:
+			return false;
+		}
 		if (type == BPF_READ) {
 			if (size != sizeof(__u8) && size != sizeof(__u16) &&
 			    size != sizeof(__u32) && size != sizeof(__u64))
@@ -3533,7 +3571,21 @@ static bool sock_addr_is_valid_access(int off, int size,
 		}
 		if (size == sizeof(__u64) &&
 		    off != offsetof(struct bpf_sock_addr, user_ip6[0]) &&
-		    off != offsetof(struct bpf_sock_addr, user_ip6[2]) &&
+		    off != offsetof(struct bpf_sock_addr, user_ip6[2]))
+			return false;
+		break;
+	case offsetof(struct bpf_sock_addr, msg_src_ip6[0]) ...
+	     offsetof(struct bpf_sock_addr, msg_src_ip6[3]):
+		if (prog->expected_attach_type != BPF_CGROUP_UDP6_SENDMSG)
+			return false;
+		if (type == BPF_READ) {
+			if (size != sizeof(__u8) && size != sizeof(__u16) &&
+			    size != sizeof(__u32) && size != sizeof(__u64))
+				return false;
+		} else if (size != sizeof(__u32) && size != sizeof(__u64)) {
+			return false;
+		}
+		if (size == sizeof(__u64) &&
 		    off != offsetof(struct bpf_sock_addr, msg_src_ip6[0]) &&
 		    off != offsetof(struct bpf_sock_addr, msg_src_ip6[2]))
 			return false;
