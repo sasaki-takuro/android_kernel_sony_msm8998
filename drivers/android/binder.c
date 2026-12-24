@@ -1965,16 +1965,23 @@ static int binder_inc_ref_for_node(struct binder_proc *proc,
 	return ret;
 }
 
+static bool binder_txns_pending_ilocked(struct binder_proc *proc);
+
 static void binder_pop_transaction_ilocked(struct binder_thread *target_thread,
 					   struct binder_transaction *t)
 {
+	struct binder_proc *proc;
+
 	BUG_ON(!target_thread);
-	assert_spin_locked(&target_thread->proc->inner_lock);
+	proc = target_thread->proc;
+	assert_spin_locked(&proc->inner_lock);
 	BUG_ON(target_thread->transaction_stack != t);
 	BUG_ON(target_thread->transaction_stack->from != target_thread);
 	target_thread->transaction_stack =
 		target_thread->transaction_stack->from_parent;
 	t->from = NULL;
+	if (proc->is_frozen && !binder_txns_pending_ilocked(proc))
+		wake_up_interruptible_all(&proc->freeze_wait);
 }
 
 /**
@@ -2096,8 +2103,8 @@ static void binder_free_transaction(struct binder_transaction *t)
 		if (t->is_outstanding) {
 			t->is_outstanding = 0;
 			target_proc->outstanding_txns--;
-			if (target_proc->outstanding_txns == 0 &&
-			    target_proc->is_frozen)
+			if (target_proc->is_frozen &&
+			    !binder_txns_pending_ilocked(target_proc))
 				wake_up_interruptible_all(&target_proc->freeze_wait);
 		}
 		if (t->buffer)
@@ -2833,11 +2840,11 @@ static int binder_proc_transaction(struct binder_transaction *t,
 		binder_enqueue_work_ilocked(&t->work, &node->async_todo);
 	}
 
-	if (!pending_async)
+	if (!pending_async) {
 		binder_wakeup_thread_ilocked(proc, thread, !oneway /* sync */);
-
-	proc->outstanding_txns++;
-	t->is_outstanding = 1;
+		proc->outstanding_txns++;
+		t->is_outstanding = 1;
+	}
 	binder_inner_proc_unlock(proc);
 	binder_node_unlock(node);
 
@@ -3400,6 +3407,8 @@ static void binder_transaction(struct binder_proc *proc,
 			goto err_dead_proc_or_thread;
 		}
 		BUG_ON(t->buffer->async_transaction != 0);
+		target_proc->outstanding_txns++;
+		t->is_outstanding = 1;
 		binder_pop_transaction_ilocked(target_thread, in_reply_to);
 		binder_enqueue_thread_work_ilocked(target_thread, &t->work);
 		binder_inner_proc_unlock(target_proc);
@@ -3752,14 +3761,25 @@ static int binder_thread_write(struct binder_proc *proc,
 				binder_node_inner_lock(buf_node);
 				BUG_ON(!buf_node->has_async_transaction);
 				BUG_ON(buf_node->proc != proc);
-				w = binder_dequeue_work_head_ilocked(
-						&buf_node->async_todo);
-				if (!w) {
+				if (proc->is_frozen) {
 					buf_node->has_async_transaction = false;
 				} else {
-					binder_enqueue_work_ilocked(
-							w, &proc->todo);
-					binder_wakeup_proc_ilocked(proc);
+					w = binder_dequeue_work_head_ilocked(
+							&buf_node->async_todo);
+					if (!w) {
+						buf_node->has_async_transaction = false;
+					} else {
+						if (w->type == BINDER_WORK_TRANSACTION) {
+							struct binder_transaction *t =
+								container_of(w, struct binder_transaction, work);
+
+							proc->outstanding_txns++;
+							t->is_outstanding = 1;
+						}
+						binder_enqueue_work_ilocked(
+								w, &proc->todo);
+						binder_wakeup_proc_ilocked(proc);
+					}
 				}
 				binder_node_inner_unlock(buf_node);
 			}
@@ -4658,6 +4678,10 @@ static int binder_thread_release(struct binder_proc *proc,
 			     (t->to_thread == thread) ? "in" : "out");
 
 		if (t->to_thread == thread) {
+			if (t->is_outstanding) {
+				t->is_outstanding = 0;
+				proc->outstanding_txns--;
+			}
 			t->to_proc = NULL;
 			t->to_thread = NULL;
 			if (t->buffer) {
@@ -4681,6 +4705,9 @@ static int binder_thread_release(struct binder_proc *proc,
 	 */
 	if (thread->looper & BINDER_LOOPER_STATE_POLL)
 		wake_up_pollfree(&thread->wait);
+
+	if (proc->is_frozen && !binder_txns_pending_ilocked(proc))
+		wake_up_interruptible_all(&proc->freeze_wait);
 
 	binder_inner_proc_unlock(thread->proc);
 
@@ -4940,6 +4967,13 @@ static void binder_unfreeze_proc(struct binder_proc *target_proc)
 		w = binder_dequeue_work_head_ilocked(&node->async_todo);
 		if (w) {
 			node->has_async_transaction = true;
+			if (w->type == BINDER_WORK_TRANSACTION) {
+				struct binder_transaction *t =
+					container_of(w, struct binder_transaction, work);
+
+				target_proc->outstanding_txns++;
+				t->is_outstanding = 1;
+			}
 			binder_enqueue_work_ilocked(w, &target_proc->todo);
 		}
 	}
