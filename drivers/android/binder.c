@@ -2801,6 +2801,12 @@ static int binder_proc_transaction(struct binder_transaction *t,
 
 	binder_inner_proc_lock(proc);
 
+	if (proc->is_dead || (thread && thread->is_dead)) {
+		binder_inner_proc_unlock(proc);
+		binder_node_unlock(node);
+		return BR_DEAD_REPLY;
+	}
+
 	if (proc->is_frozen) {
 		if (oneway) {
 			proc->async_recv = true;
@@ -2811,12 +2817,6 @@ static int binder_proc_transaction(struct binder_transaction *t,
 			binder_node_unlock(node);
 			return BR_FROZEN_REPLY;
 		}
-	}
-
-	if (proc->is_dead || (thread && thread->is_dead)) {
-		binder_inner_proc_unlock(proc);
-		binder_node_unlock(node);
-		return BR_DEAD_REPLY;
 	}
 
 	if (oneway && !proc->is_frozen) {
