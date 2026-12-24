@@ -540,7 +540,7 @@ static int trie_get_next_key(struct bpf_map *map, void *_key, void *_next_key)
 	 * current node so we can backtrack to the parent without parent
 	 * pointers.
 	 */
-	node_stack = kmalloc_array(trie->max_prefixlen,
+	node_stack = kmalloc_array(trie->max_prefixlen + 1,
 				   sizeof(struct lpm_trie_node *),
 				   GFP_ATOMIC | __GFP_NOWARN);
 	if (!node_stack)
@@ -561,6 +561,10 @@ static int trie_get_next_key(struct bpf_map *map, void *_key, void *_next_key)
 
 	/* Find the node corresponding to @key and record the path. */
 	for (node = search_root; node;) {
+		if (WARN_ON_ONCE(stack_ptr >= (int)trie->max_prefixlen)) {
+			err = -EFAULT;
+			goto out;
+		}
 		node_stack[++stack_ptr] = node;
 		matchlen = longest_prefix_match(trie, node, key);
 		if (node->prefixlen != matchlen ||
