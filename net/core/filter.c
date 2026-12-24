@@ -2322,16 +2322,11 @@ static int bpf_skb_net_grow(struct sk_buff *skb, u32 off, u32 len_diff,
 			    u64 flags)
 {
 	bool encap = flags & BPF_F_ADJ_ROOM_ENCAP_L3_MASK;
-	u16 mac_len = skb->mac_len;
-	u16 inner_net = 0;
+	u16 inner_net = 0, inner_trans = 0;
 	int ret;
 
 	if (skb_is_gso(skb))
 		return -ENOTSUPP;
-
-	ret = skb_cow_head(skb, len_diff);
-	if (unlikely(ret < 0))
-		return ret;
 
 	if (encap) {
 		if (skb->protocol != htons(ETH_P_IP) &&
@@ -2345,25 +2340,36 @@ static int bpf_skb_net_grow(struct sk_buff *skb, u32 off, u32 len_diff,
 		if (flags & BPF_F_ADJ_ROOM_ENCAP_L4_GRE &&
 		    flags & BPF_F_ADJ_ROOM_ENCAP_L4_UDP)
 			return -EINVAL;
+	}
 
-		inner_net = skb_network_offset(skb);
+	ret = __bpf_try_make_writable(skb, off);
+	if (unlikely(ret < 0))
+		return ret;
+
+	ret = skb_cow_head(skb, len_diff);
+	if (unlikely(ret < 0))
+		return ret;
+
+	if (encap) {
+		inner_net = skb->network_header;
+		inner_trans = skb->transport_header;
 	}
 
 	__skb_push(skb, len_diff);
 	memmove(skb->data, skb->data + len_diff, off);
 	memset(skb->data + off, 0, len_diff);
 
-	skb->mac_header -= len_diff;
+	if (skb_mac_header_was_set(skb))
+		skb->mac_header -= len_diff;
 	skb->network_header -= len_diff;
 	skb->transport_header -= len_diff;
 
 	if (encap) {
 		skb->inner_mac_header = skb->mac_header;
 		skb->inner_network_header = inner_net;
-		skb->inner_transport_header = skb->transport_header;
+		skb->inner_transport_header = inner_trans;
 		skb_set_inner_protocol(skb, skb->protocol);
 
-		skb->network_header += mac_len;
 		skb->transport_header = skb->network_header + len_diff;
 		if (flags & BPF_F_ADJ_ROOM_ENCAP_L3_IPV6)
 			skb->protocol = htons(ETH_P_IPV6);
@@ -2385,14 +2391,15 @@ static int bpf_skb_net_shrink(struct sk_buff *skb, u32 off, u32 len_diff,
 	if (skb_is_gso(skb))
 		return -ENOTSUPP;
 
-	ret = skb_unclone(skb, GFP_ATOMIC);
+	ret = __bpf_try_make_writable(skb, off + len_diff);
 	if (unlikely(ret < 0))
 		return ret;
 
 	memmove(skb->data + len_diff, skb->data, off);
 	__skb_pull(skb, len_diff);
 
-	skb->mac_header += len_diff;
+	if (skb_mac_header_was_set(skb))
+		skb->mac_header += len_diff;
 	skb->network_header += len_diff;
 	skb->transport_header += len_diff;
 
@@ -2402,8 +2409,8 @@ static int bpf_skb_net_shrink(struct sk_buff *skb, u32 off, u32 len_diff,
 BPF_CALL_4(bpf_skb_adjust_room, struct sk_buff *, skb, s32, len_diff,
 	   u32, mode, u64, flags)
 {
-	u32 len_cur, len_diff_abs = abs(len_diff);
-	u32 off = skb_network_offset(skb);
+	u32 len_cur, len_diff_abs;
+	int off = skb_network_offset(skb);
 	bool shrink = len_diff < 0;
 	int ret;
 
@@ -2412,8 +2419,11 @@ BPF_CALL_4(bpf_skb_adjust_room, struct sk_buff *, skb, s32, len_diff,
 			       BPF_F_ADJ_ROOM_ENCAP_L4_UDP |
 			       BPF_F_ADJ_ROOM_FIXED_GSO)))
 		return -EINVAL;
-	if (unlikely(len_diff_abs > 0xfffU))
+	if (unlikely(len_diff < -0xfff || len_diff > 0xfff))
 		return -EFAULT;
+	if (unlikely(off < 0))
+		return -EINVAL;
+	len_diff_abs = abs(len_diff);
 
 	switch (mode) {
 	case BPF_ADJ_ROOM_NET:
@@ -2428,8 +2438,11 @@ BPF_CALL_4(bpf_skb_adjust_room, struct sk_buff *, skb, s32, len_diff,
 		return -ENOTSUPP;
 	}
 
+	if (unlikely((u32)off > skb->len))
+		return -EINVAL;
+
 	if (shrink) {
-		if (skb->len < off + len_diff_abs)
+		if (skb->len < (u32)off + len_diff_abs)
 			return -EINVAL;
 		ret = bpf_skb_net_shrink(skb, off, len_diff_abs, flags);
 	} else {
