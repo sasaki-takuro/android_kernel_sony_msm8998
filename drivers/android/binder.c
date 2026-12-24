@@ -542,6 +542,7 @@ struct binder_proc {
 	bool is_frozen;
 	bool sync_recv;
 	bool async_recv;
+	struct mutex freeze_lock;
 	wait_queue_head_t freeze_wait;
 	int outstanding_txns;
 	bool oneway_spam_detection_enabled;
@@ -4944,7 +4945,7 @@ static bool binder_txns_pending_ilocked(struct binder_proc *proc)
 	return false;
 }
 
-static void binder_unfreeze_proc(struct binder_proc *target_proc)
+static void binder_unfreeze_proc_locked(struct binder_proc *target_proc)
 {
 	struct rb_node *n;
 
@@ -4982,6 +4983,13 @@ static void binder_unfreeze_proc(struct binder_proc *target_proc)
 	binder_inner_proc_unlock(target_proc);
 }
 
+static void binder_unfreeze_proc(struct binder_proc *target_proc)
+{
+	mutex_lock(&target_proc->freeze_lock);
+	binder_unfreeze_proc_locked(target_proc);
+	mutex_unlock(&target_proc->freeze_lock);
+}
+
 static int binder_ioctl_freeze(struct binder_freeze_info *info,
 			       struct binder_proc *target_proc)
 {
@@ -4992,28 +5000,50 @@ static int binder_ioctl_freeze(struct binder_freeze_info *info,
 		return 0;
 	}
 
+	if (mutex_lock_interruptible(&target_proc->freeze_lock))
+		return -ERESTARTSYS;
+
 	binder_inner_proc_lock(target_proc);
+	if (target_proc->is_dead) {
+		binder_inner_proc_unlock(target_proc);
+		mutex_unlock(&target_proc->freeze_lock);
+		return -EINVAL;
+	}
+	if (target_proc->is_frozen) {
+		binder_inner_proc_unlock(target_proc);
+		mutex_unlock(&target_proc->freeze_lock);
+		return 0;
+	}
 	target_proc->sync_recv = false;
 	target_proc->async_recv = false;
 	target_proc->is_frozen = true;
 	binder_inner_proc_unlock(target_proc);
 
 	if (info->timeout_ms > 0) {
-		ret = wait_event_interruptible_timeout(
+		long wait_ret;
+
+		wait_ret = wait_event_interruptible_timeout(
 			target_proc->freeze_wait,
 			({
-				bool pending;
+				bool done;
 
 				binder_inner_proc_lock(target_proc);
-				pending = binder_txns_pending_ilocked(target_proc);
+				done = !binder_txns_pending_ilocked(target_proc) ||
+				       target_proc->is_dead;
 				binder_inner_proc_unlock(target_proc);
-				!pending;
+				done;
 			}),
 			msecs_to_jiffies(info->timeout_ms));
-		if (!ret)
+		if (wait_ret == 0)
 			ret = -EAGAIN;
-		else if (ret > 0)
-			ret = 0;
+		else if (wait_ret < 0)
+			ret = wait_ret;
+		else {
+			binder_inner_proc_lock(target_proc);
+			if (target_proc->is_dead)
+				ret = -EINVAL;
+			binder_inner_proc_unlock(target_proc);
+		}
 	} else {
 		binder_inner_proc_lock(target_proc);
 		if (binder_txns_pending_ilocked(target_proc))
@@ -5022,8 +5052,9 @@ static int binder_ioctl_freeze(struct binder_freeze_info *info,
 	}
 
 	if (ret)
-		binder_unfreeze_proc(target_proc);
+		binder_unfreeze_proc_locked(target_proc);
 
+	mutex_unlock(&target_proc->freeze_lock);
 	return ret;
 }
 
@@ -5385,6 +5416,7 @@ static int binder_open(struct inode *nodp, struct file *filp)
 	proc->cred = get_cred(filp->f_cred);
 	mutex_init(&proc->files_lock);
 	INIT_LIST_HEAD(&proc->todo);
+	mutex_init(&proc->freeze_lock);
 	init_waitqueue_head(&proc->freeze_wait);
 	if (binder_supported_policy(current->policy)) {
 		proc->default_priority.sched_policy = current->policy;
@@ -5569,6 +5601,7 @@ static void binder_deferred_release(struct binder_proc *proc)
 	atomic_inc(&proc->tmp_ref);
 
 	proc->is_dead = true;
+	wake_up_interruptible_all(&proc->freeze_wait);
 	threads = 0;
 	active_transactions = 0;
 	while ((n = rb_first(&proc->threads))) {
