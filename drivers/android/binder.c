@@ -315,7 +315,7 @@ struct binder_error {
  *                        (protected by @proc->inner_lock if @proc
  *                        and by @lock)
  * @has_async_transaction: async transaction to node in progress
- *                        (protected by @lock)
+ *                        (protected by @proc->inner_lock)
  * @sched_policy:         minimum scheduling policy for node
  *                        (invariant after initialized)
  * @accept_fds:           file descriptor operations supported for node
@@ -4919,12 +4919,16 @@ static bool binder_txns_pending_ilocked(struct binder_proc *proc)
 static void binder_unfreeze_proc(struct binder_proc *target_proc)
 {
 	struct rb_node *n;
-	struct binder_node *last_node = NULL;
 
 	binder_inner_proc_lock(target_proc);
 	target_proc->sync_recv = false;
 	target_proc->async_recv = false;
 	target_proc->is_frozen = false;
+
+	if (target_proc->is_dead) {
+		binder_inner_proc_unlock(target_proc);
+		return;
+	}
 
 	for (n = rb_first(&target_proc->nodes); n != NULL; n = rb_next(n)) {
 		struct binder_node *node = rb_entry(n, struct binder_node, rb_node);
@@ -4933,28 +4937,14 @@ static void binder_unfreeze_proc(struct binder_proc *target_proc)
 		if (node->has_async_transaction || list_empty(&node->async_todo))
 			continue;
 
-		binder_inc_node_tmpref_ilocked(node);
-		binder_inner_proc_unlock(target_proc);
-		if (last_node)
-			binder_put_node(last_node);
-		binder_node_inner_lock(node);
-		if (node->proc == target_proc &&
-		    !node->has_async_transaction &&
-		    !list_empty(&node->async_todo)) {
-			w = binder_dequeue_work_head_ilocked(&node->async_todo);
-			if (w) {
-				node->has_async_transaction = true;
-				binder_enqueue_work_ilocked(w, &target_proc->todo);
-			}
+		w = binder_dequeue_work_head_ilocked(&node->async_todo);
+		if (w) {
+			node->has_async_transaction = true;
+			binder_enqueue_work_ilocked(w, &target_proc->todo);
 		}
-		binder_node_inner_unlock(node);
-		last_node = node;
-		binder_inner_proc_lock(target_proc);
 	}
 	binder_wakeup_proc_ilocked(target_proc);
 	binder_inner_proc_unlock(target_proc);
-	if (last_node)
-		binder_put_node(last_node);
 }
 
 static int binder_ioctl_freeze(struct binder_freeze_info *info,
