@@ -3651,29 +3651,34 @@ void cgroup_leave_frozen(bool always_leave)
 {
 	struct cgroup *cgrp;
 	unsigned long flags;
-	bool rearm = false;
 
-	spin_lock_irqsave(&css_set_lock, flags);
+	if (always_leave) {
+		spin_lock_irqsave(&css_set_lock, flags);
+		if (current->frozen) {
+			cgrp = task_css_set(current)->dfl_cgrp;
+			current->frozen = false;
+			cgrp->frozen_cnt--;
+			cgroup_update_frozen(cgrp);
+		}
+		spin_unlock_irqrestore(&css_set_lock, flags);
+		return;
+	}
+
+	spin_lock_irqsave(&current->sighand->siglock, flags);
+	spin_lock(&css_set_lock);
 	cgrp = task_css_set(current)->dfl_cgrp;
-	if (always_leave || !cgrp->e_freeze) {
+	if (!cgrp->e_freeze) {
 		if (current->frozen) {
 			current->frozen = false;
 			cgrp->frozen_cnt--;
 			cgroup_update_frozen(cgrp);
 		}
 	} else if (!(current->jobctl & JOBCTL_TRAP_FREEZE)) {
-		rearm = true;
-	}
-	spin_unlock_irqrestore(&css_set_lock, flags);
-
-	if (rearm) {
-		spin_lock_irqsave(&current->sighand->siglock, flags);
-		if (!(current->jobctl & JOBCTL_TRAP_FREEZE)) {
-			task_set_jobctl_pending(current, JOBCTL_TRAP_FREEZE);
+		if (task_set_jobctl_pending(current, JOBCTL_TRAP_FREEZE))
 			set_tsk_thread_flag(current, TIF_SIGPENDING);
-		}
-		spin_unlock_irqrestore(&current->sighand->siglock, flags);
 	}
+	spin_unlock(&css_set_lock);
+	spin_unlock_irqrestore(&current->sighand->siglock, flags);
 }
 
 static void cgroup_freeze_tasks(struct cgroup *cgrp, bool freeze)
@@ -3704,11 +3709,17 @@ static void cgroup_freeze(struct cgroup *cgrp, bool freeze)
 		clear_bit(CGRP_FREEZE, &cgrp->flags);
 
 	cgroup_for_each_live_descendant_pre(dsct, d_css, cgrp) {
+		bool do_freeze = false;
+
+		spin_lock_irq(&css_set_lock);
 		dsct->e_freeze += delta;
 		WARN_ON_ONCE(dsct->e_freeze < 0);
-
 		if ((freeze && dsct->e_freeze == 1) ||
 		    (!freeze && dsct->e_freeze == 0)) {
+			do_freeze = true;
+		}
+		spin_unlock_irq(&css_set_lock);
+		if (do_freeze) {
 			cgroup_freeze_tasks(dsct, freeze);
 			spin_lock_irq(&css_set_lock);
 			cgroup_update_frozen(dsct);
