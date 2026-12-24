@@ -175,41 +175,42 @@ BPF_CALL_5(bpf_trace_printk, char *, fmt, u32, fmt_size, u64, arg1,
 	int fmt_cnt = 0;
 	u64 unsafe_addr = 0;
 	char buf[64];
+	char fmt_buf[MAX_BPF_STACK];
 	int i;
 
-	/*
-	 * bpf_check()->check_func_arg()->check_stack_boundary()
-	 * guarantees that fmt points to bpf program stack,
-	 * fmt_size bytes of it were initialized and fmt_size > 0
-	 */
-	if (fmt[--fmt_size] != 0)
+	if (!fmt_size || fmt_size > sizeof(fmt_buf))
+		return -EINVAL;
+
+	memcpy(fmt_buf, fmt, fmt_size);
+	if (fmt_buf[--fmt_size] != 0)
 		return -EINVAL;
 
 	/* check format string for allowed specifiers */
 	for (i = 0; i < fmt_size; i++) {
-		if ((!isprint(fmt[i]) && !isspace(fmt[i])) || !isascii(fmt[i]))
+		if ((!isprint(fmt_buf[i]) && !isspace(fmt_buf[i])) ||
+		    !isascii(fmt_buf[i]))
 			return -EINVAL;
 
-		if (fmt[i] != '%')
+		if (fmt_buf[i] != '%')
 			continue;
 
 		if (fmt_cnt >= 3)
 			return -EINVAL;
 
-		/* fmt[i] != 0 && fmt[last] == 0, so we can access fmt[i + 1] */
+		/* fmt_buf[i] != 0 && fmt_buf[last] == 0, so fmt_buf[i + 1] is safe */
 		i++;
-		if (fmt[i] == 'l') {
+		if (fmt_buf[i] == 'l') {
 			mod[fmt_cnt]++;
 			i++;
-		} else if (fmt[i] == 'p' || fmt[i] == 's') {
+		} else if (fmt_buf[i] == 'p' || fmt_buf[i] == 's') {
 			mod[fmt_cnt]++;
 			/* disallow any further format extensions */
-			if (fmt[i + 1] != 0 &&
-			    !isspace(fmt[i + 1]) &&
-			    !ispunct(fmt[i + 1]))
+			if (fmt_buf[i + 1] != 0 &&
+			    !isspace(fmt_buf[i + 1]) &&
+			    !ispunct(fmt_buf[i + 1]))
 				return -EINVAL;
 			fmt_cnt++;
-			if (fmt[i] == 's') {
+			if (fmt_buf[i] == 's') {
 				if (str_seen)
 					/* allow only one '%s' per fmt string */
 					return -EINVAL;
@@ -237,12 +238,12 @@ BPF_CALL_5(bpf_trace_printk, char *, fmt, u32, fmt_size, u64, arg1,
 			continue;
 		}
 
-		if (fmt[i] == 'l') {
+		if (fmt_buf[i] == 'l') {
 			mod[fmt_cnt]++;
 			i++;
 		}
 
-		if (fmt[i] != 'd' && fmt[i] != 'u' && fmt[i] != 'x')
+		if (fmt_buf[i] != 'd' && fmt_buf[i] != 'u' && fmt_buf[i] != 'x')
 			return -EINVAL;
 		fmt_cnt++;
 	}
@@ -253,7 +254,7 @@ BPF_CALL_5(bpf_trace_printk, char *, fmt, u32, fmt_size, u64, arg1,
 #define __BPF_TP_EMIT()	__BPF_ARG3_TP()
 #define __BPF_TP(...)							\
 	__trace_printk(1 /* Fake ip will not be printed. */,		\
-		       fmt, ##__VA_ARGS__)
+		       fmt_buf, ##__VA_ARGS__)
 
 #define __BPF_ARG1_TP(...)						\
 	((mod[0] == 2 || (mod[0] == 1 && __BITS_PER_LONG == 64))	\
