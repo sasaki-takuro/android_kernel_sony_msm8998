@@ -265,7 +265,7 @@ struct cgroup {
 
 	/*
 	 * Effective freeze state (> 0 if frozen by self or ancestor).
-	 * Protected by cgroup_mutex.
+	 * Protected by cgroup_mutex and css_set_lock.
 	 */
 	int e_freeze;
 
