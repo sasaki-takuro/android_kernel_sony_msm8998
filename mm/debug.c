@@ -30,6 +30,7 @@ static const struct trace_print_flags pageflag_names[] = {
 	{1UL << PG_dirty,		"dirty"		},
 	{1UL << PG_lru,			"lru"		},
 	{1UL << PG_active,		"active"	},
+	{1UL << PG_workingset,		"workingset"	},
 	{1UL << PG_slab,		"slab"		},
 	{1UL << PG_owner_priv_1,	"owner_priv_1"	},
 	{1UL << PG_arch_1,		"arch_1"	},
@@ -74,7 +75,7 @@ static void dump_flags(unsigned long flags,
 	pr_emerg("flags: %#lx(", flags);
 
 	/* remove zone id */
-	flags &= (1UL << NR_PAGEFLAGS) - 1;
+	flags &= ((1UL << NR_PAGEFLAGS) - 1) | LRU_GEN_MASK | LRU_REFS_MASK;
 
 	for (i = 0; i < count && flags; i++) {
 

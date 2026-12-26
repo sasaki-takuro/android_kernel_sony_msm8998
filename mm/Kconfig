@@ -751,3 +751,14 @@ config VM_MAX_READAHEAD
 	 This sets the VM_MAX_READAHEAD value to allow the readahead window
 	 to grow to a maximum size of configured. This will benefit sequential
 	 read throughput and thus early boot performance.
+
+config LRU_GEN
+	bool "Multi-Gen LRU"
+	depends on MMU
+	# the following options can use up the spare bits in page flags
+	depends on 64BIT || !SPARSEMEM || SPARSEMEM_VMEMMAP
+	default n
+	help
+	  A high performance multi-generational LRU implementation for page
+	  reclaim. Currently reserved for staged backport; leave N unless
+	  testing MGLRU bring-up.
