@@ -994,7 +994,7 @@ static bool binder_has_work_ilocked(struct binder_thread *thread,
 {
 	return thread->process_todo ||
 		thread->looper_need_return ||
-		(do_proc_work && !thread->proc->is_frozen &&
+		(do_proc_work &&
 		 !binder_worklist_empty_ilocked(&thread->proc->todo));
 }
 
@@ -4147,9 +4147,7 @@ static int binder_thread_write(struct binder_proc *proc,
 						binder_enqueue_work_ilocked(
 							&freeze->work,
 							&proc->todo);
-						if (!proc->is_frozen)
-							binder_wakeup_proc_ilocked(
-								proc);
+						binder_wakeup_proc_ilocked(proc);
 						binder_inner_proc_unlock(proc);
 					}
 				}
@@ -4189,9 +4187,7 @@ static int binder_thread_write(struct binder_proc *proc,
 							binder_enqueue_work_ilocked(
 								&freeze->work,
 								&proc->todo);
-							if (!proc->is_frozen)
-								binder_wakeup_proc_ilocked(
-									proc);
+							binder_wakeup_proc_ilocked(proc);
 						}
 					} else {
 						BUG_ON(freeze->work.type !=
@@ -4252,17 +4248,14 @@ static int binder_thread_write(struct binder_proc *proc,
 				else {
 					binder_enqueue_work_ilocked(
 						&freeze->work, &proc->todo);
-					if (!proc->is_frozen)
-						binder_wakeup_proc_ilocked(
-							proc);
+					binder_wakeup_proc_ilocked(proc);
 				}
 			} else if (freeze->resent) {
 				freeze->resent = false;
 				freeze->work.type = BINDER_WORK_FROZEN_BINDER;
 				binder_enqueue_work_ilocked(&freeze->work,
 							    &proc->todo);
-				if (!proc->is_frozen)
-					binder_wakeup_proc_ilocked(proc);
+				binder_wakeup_proc_ilocked(proc);
 			}
 			binder_inner_proc_unlock(proc);
 		} break;
@@ -4371,7 +4364,7 @@ static int binder_thread_read(struct binder_proc *proc,
 
 retry:
 	binder_inner_proc_lock(proc);
-	wait_for_proc_work = !proc->is_frozen &&
+	wait_for_proc_work =
 		binder_available_for_proc_work_ilocked(thread);
 	binder_inner_proc_unlock(proc);
 
