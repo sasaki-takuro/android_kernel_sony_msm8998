@@ -762,3 +762,14 @@ config LRU_GEN
 	  A high performance multi-generational LRU implementation for page
 	  reclaim. Currently reserved for staged backport; leave N unless
 	  testing MGLRU bring-up.
+
+config LRU_GEN_ENABLED
+	bool "Enable by default"
+	depends on LRU_GEN
+	default n
+	help
+	  This option enables the multi-gen LRU by default.
+
+	  Note: in the current staged backport phase, runtime activation
+	  remains disabled (static key OFF) until the core aging and eviction
+	  engine is implemented.

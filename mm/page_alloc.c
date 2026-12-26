@@ -5472,6 +5472,7 @@ static void __paginginit free_area_init_core(struct pglist_data *pgdat)
 		/* For bootup, initialized properly in watermark setup */
 		mod_zone_page_state(zone, NR_ALLOC_BATCH, zone->managed_pages);
 
+		lru_gen_init_zone(zone);
 		lruvec_init(&zone->lruvec);
 		if (!size)
 			continue;

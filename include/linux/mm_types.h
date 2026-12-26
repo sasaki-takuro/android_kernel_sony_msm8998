@@ -533,9 +533,40 @@ struct mm_struct {
 #ifdef CONFIG_MSM_APP_SETTINGS
 	int app_setting;
 #endif
+#ifdef CONFIG_LRU_GEN
+	struct {
+		/* the multi-gen LRU lists, lazily updated on migration */
+		struct list_head list;
+		/* serialize add/del/migrate of this mm */
+		spinlock_t lock;
+#ifdef CONFIG_MEMCG
+		/* the multi-gen LRU list this mm belongs to */
+		struct mem_cgroup *memcg;
+#endif
+	} lru_gen;
+#endif
 
 	struct work_struct async_put_work;
 };
+
+#ifdef CONFIG_LRU_GEN
+#ifdef CONFIG_MEMCG
+#define INIT_MM_LRU_GEN(name)						\
+	.lru_gen = {							\
+		.list	= LIST_HEAD_INIT(name.lru_gen.list),		\
+		.lock	= __SPIN_LOCK_UNLOCKED(name.lru_gen.lock),	\
+		.memcg	= NULL,						\
+	},
+#else
+#define INIT_MM_LRU_GEN(name)						\
+	.lru_gen = {							\
+		.list	= LIST_HEAD_INIT(name.lru_gen.list),		\
+		.lock	= __SPIN_LOCK_UNLOCKED(name.lru_gen.lock),	\
+	},
+#endif
+#else
+#define INIT_MM_LRU_GEN(name)
+#endif
 
 static inline void mm_init_cpumask(struct mm_struct *mm)
 {

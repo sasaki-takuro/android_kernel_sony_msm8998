@@ -17,6 +17,7 @@
 #include <linux/pageblock-flags.h>
 #include <linux/page-flags-layout.h>
 #include <linux/atomic.h>
+#include <linux/jump_label.h>
 #include <asm/page.h>
 
 /* Free memory management - zoned buddy allocator.  */
@@ -233,9 +234,220 @@ struct zone_reclaim_stat {
 	unsigned long		recent_scanned[2];
 };
 
+struct mm_struct;
+struct mem_cgroup;
+struct zone;
+struct lruvec;
+
+#ifdef CONFIG_LRU_GEN
+/*
+ * Multi-Gen LRU (zone-based minimal backport)
+ *
+ * Each zone-scoped struct lruvec embeds a struct lru_gen_struct (per-zone
+ * generations for anon and file) and a struct lru_gen_mm_state (page table
+ * walk cursor for this lruvec). Each struct zone embeds a struct lru_gen_memcg
+ * to link online memcg lruvecs belonging to that zone.
+ */
+#define MIN_NR_GENS		2U
+#define MAX_NR_GENS		4U
+#define MAX_NR_TIERS		4U
+#define ANON_AND_FILE		2
+#define NR_HIST_GENS		MAX_NR_GENS
+
+enum {
+	LRU_GEN_CORE,
+	LRU_GEN_MM_WALK,
+	LRU_GEN_NONLEAF_YOUNG,
+	NR_LRU_GEN_CAPS
+};
+
+#define LRU_GEN_CAPS_MASK	((1UL << NR_LRU_GEN_CAPS) - 1)
+
+enum {
+	MM_LEAF_TOTAL,		/* total leaf entries */
+	MM_LEAF_OLD,		/* old leaf entries */
+	MM_LEAF_YOUNG,		/* young leaf entries */
+	MM_NONLEAF_TOTAL,	/* total non-leaf entries */
+	MM_NONLEAF_FOUND,	/* non-leaf entries found in Bloom filters */
+	MM_NONLEAF_ADDED,	/* non-leaf entries added to Bloom filters */
+	NR_MM_STATS
+};
+
+/*
+ * Per-lruvec (per-(memcg, zone) or per-zone when !MEMCG) generation state.
+ * Protected by lruvec_zone(lruvec)->lru_lock.
+ */
+struct lru_gen_struct {
+	/* the aging increments the youngest generation number */
+	unsigned long max_seq;
+	/* the eviction increments the oldest generation numbers */
+	unsigned long min_seq[ANON_AND_FILE];
+	/* the birth time of each generation in jiffies */
+	unsigned long timestamps[MAX_NR_GENS];
+	/* the multi-gen LRU lists, lazily updated on promotion */
+	struct list_head lists[MAX_NR_GENS][ANON_AND_FILE];
+	/* the sizes of the multi-gen LRU lists */
+	long nr_pages[MAX_NR_GENS][ANON_AND_FILE];
+	/* the exponential moving average refaulted */
+	unsigned long avg_refaulted[ANON_AND_FILE][MAX_NR_TIERS];
+	/* the exponential moving average total */
+	unsigned long avg_total[ANON_AND_FILE][MAX_NR_TIERS];
+	/* the first tier doesn't need protection, hence the minus one */
+	unsigned long protected[NR_HIST_GENS][ANON_AND_FILE][MAX_NR_TIERS - 1];
+	/* can be modified without holding lru_lock */
+	atomic_long_t evicted[NR_HIST_GENS][ANON_AND_FILE][MAX_NR_TIERS];
+	atomic_long_t refaulted[NR_HIST_GENS][ANON_AND_FILE][MAX_NR_TIERS];
+	/* whether the multi-gen LRU is enabled for this lruvec */
+	bool enabled;
+#ifdef CONFIG_MEMCG
+	/* the lruvec's membership in zone->memcg_lru */
+	struct list_head list;
+	/* the generation bucket in zone->memcg_lru */
+	int gen;
+	/* whether this lruvec is currently linked in zone->memcg_lru */
+	bool on_memcg_lru;
+#endif
+};
+
+/*
+ * Per-memcg (or global when !MEMCG) list of mm_structs to walk during aging.
+ */
+struct lru_gen_mm_list {
+	/* the addition to the tail and deletion from anywhere */
+	struct list_head fifo;
+	/* serialize fifo modifications and mm_state cursor updates */
+	spinlock_t lock;
+	/* number of tracked mm_structs */
+	unsigned long nr_mms;
+};
+
+/*
+ * Per-lruvec (per-zone) page table walker state.
+ * head/tail/nr_walkers are protected by the owning lru_gen_mm_list->lock.
+ */
+struct lru_gen_mm_state {
+	/* set to max_seq after each iteration */
+	unsigned long seq;
+	/* where the current iteration continues (inclusive) */
+	struct list_head *head;
+	/* where the last iteration ended (inclusive) */
+	struct list_head *tail;
+	/* to wait for the last page table walker to finish */
+	wait_queue_head_t wait;
+	/* the number of concurrent page table walkers */
+	int nr_walkers;
+};
+
+#ifdef CONFIG_MEMCG
+/*
+ * Per-zone list of online memcg lruvecs, bucketed by generation.
+ */
+struct lru_gen_memcg {
+	/* the per-generation fifo lists of lruvecs */
+	struct list_head fifo[MAX_NR_GENS];
+	/* serialize fifo modifications */
+	spinlock_t lock;
+	/* number of lruvecs linked in this zone's memcg_lru */
+	unsigned long nr_memcgs;
+};
+#endif
+
+DECLARE_STATIC_KEY_FALSE(lru_gen_enabled_key);
+
+static inline bool lru_gen_enabled(void)
+{
+	return static_branch_unlikely(&lru_gen_enabled_key);
+}
+
+extern unsigned long lru_gen_min_ttl;
+
+void lru_gen_init_zone(struct zone *zone);
+void lru_gen_init_lruvec(struct lruvec *lruvec);
+void lru_gen_init_mm(struct mm_struct *mm);
+void lru_gen_add_mm(struct mm_struct *mm);
+void lru_gen_del_mm(struct mm_struct *mm);
+#ifdef CONFIG_MEMCG
+void lru_gen_migrate_mm(struct mm_struct *mm);
+void lru_gen_init_memcg(struct mem_cgroup *memcg);
+void lru_gen_init_memcg_lruvec(struct lruvec *lruvec,
+			       struct mem_cgroup *memcg);
+void lru_gen_online_memcg(struct mem_cgroup *memcg);
+void lru_gen_offline_memcg(struct mem_cgroup *memcg);
+void lru_gen_release_memcg(struct mem_cgroup *memcg);
+void lru_gen_exit_memcg(struct mem_cgroup *memcg);
+#else
+static inline void lru_gen_migrate_mm(struct mm_struct *mm)
+{
+}
+#endif
+
+#else /* !CONFIG_LRU_GEN */
+
+static inline bool lru_gen_enabled(void)
+{
+	return false;
+}
+
+static inline void lru_gen_init_zone(struct zone *zone)
+{
+}
+
+static inline void lru_gen_init_lruvec(struct lruvec *lruvec)
+{
+}
+
+static inline void lru_gen_init_mm(struct mm_struct *mm)
+{
+}
+
+static inline void lru_gen_add_mm(struct mm_struct *mm)
+{
+}
+
+static inline void lru_gen_del_mm(struct mm_struct *mm)
+{
+}
+
+static inline void lru_gen_migrate_mm(struct mm_struct *mm)
+{
+}
+
+static inline void lru_gen_init_memcg(struct mem_cgroup *memcg)
+{
+}
+
+static inline void lru_gen_init_memcg_lruvec(struct lruvec *lruvec,
+					     struct mem_cgroup *memcg)
+{
+}
+
+static inline void lru_gen_online_memcg(struct mem_cgroup *memcg)
+{
+}
+
+static inline void lru_gen_offline_memcg(struct mem_cgroup *memcg)
+{
+}
+
+static inline void lru_gen_release_memcg(struct mem_cgroup *memcg)
+{
+}
+
+static inline void lru_gen_exit_memcg(struct mem_cgroup *memcg)
+{
+}
+
+#endif /* CONFIG_LRU_GEN */
+
 struct lruvec {
 	struct list_head lists[NR_LRU_LISTS];
 	struct zone_reclaim_stat reclaim_stat;
+#ifdef CONFIG_LRU_GEN
+	/* evictable pages divided into generations */
+	struct lru_gen_struct lrugen;
+	/* to concurrently iterate lru_gen_mm_list */
+	struct lru_gen_mm_state mm_state;
+#endif
 #ifdef CONFIG_MEMCG
 	struct zone *zone;
 #endif
@@ -514,6 +726,9 @@ struct zone {
 	/* Fields commonly accessed by the page reclaim scanner */
 	spinlock_t		lru_lock;
 	struct lruvec		lruvec;
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+	struct lru_gen_memcg	memcg_lru;
+#endif
 
 	/* Evictions & activations on the inactive file list */
 	atomic_long_t		inactive_age;

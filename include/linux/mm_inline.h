@@ -22,12 +22,131 @@ static inline int page_is_file_cache(struct page *page)
 	return !PageSwapBacked(page);
 }
 
+#ifdef CONFIG_LRU_GEN
+
+static inline int lru_gen_from_seq(unsigned long seq)
+{
+	return seq % MAX_NR_GENS;
+}
+
+static inline bool lru_gen_is_active(struct lruvec *lruvec, int gen)
+{
+	unsigned long max_seq = lruvec->lrugen.max_seq;
+
+	VM_BUG_ON(gen >= MAX_NR_GENS);
+
+	return gen == lru_gen_from_seq(max_seq) ||
+	       gen == lru_gen_from_seq(max_seq - 1);
+}
+
+static inline int page_lru_gen(struct page *page)
+{
+	unsigned long flags = READ_ONCE(page->flags);
+
+	return ((flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
+}
+
+static inline int page_lru_refs(struct page *page)
+{
+	unsigned long flags = READ_ONCE(page->flags);
+
+	return (flags & LRU_REFS_MASK) >> LRU_REFS_PGOFF;
+}
+
+static __always_inline bool lru_gen_add_page(struct lruvec *lruvec,
+					     struct page *page,
+					     bool reclaiming)
+{
+	if (!lru_gen_enabled())
+		return false;
+
+	/*
+	 * Phase 1 stub: core aging/eviction is not active yet. Returning false
+	 * keeps pages on the standard LRU lists and preserves all zone/memcg
+	 * LRU counters unchanged.
+	 */
+	return false;
+}
+
+static __always_inline bool lru_gen_del_page(struct lruvec *lruvec,
+					     struct page *page,
+					     bool reclaiming)
+{
+	if (!lru_gen_enabled())
+		return false;
+
+	/*
+	 * Phase 1 stub: pages are not yet placed on lrugen->lists, so fall
+	 * back to the standard LRU deletion path.
+	 */
+	return false;
+}
+
+static __always_inline bool lru_gen_mark_page_accessed(struct page *page)
+{
+	if (!lru_gen_enabled())
+		return false;
+
+	/* Phase 1 stub: keep legacy mark_page_accessed() behavior. */
+	return false;
+}
+
+#else /* !CONFIG_LRU_GEN */
+
+static inline int page_lru_gen(struct page *page)
+{
+	return -1;
+}
+
+static inline int page_lru_refs(struct page *page)
+{
+	return 0;
+}
+
+static __always_inline bool lru_gen_add_page(struct lruvec *lruvec,
+					     struct page *page,
+					     bool reclaiming)
+{
+	return false;
+}
+
+static __always_inline bool lru_gen_del_page(struct lruvec *lruvec,
+					     struct page *page,
+					     bool reclaiming)
+{
+	return false;
+}
+
+static __always_inline bool lru_gen_mark_page_accessed(struct page *page)
+{
+	return false;
+}
+
+#endif /* CONFIG_LRU_GEN */
+
 static __always_inline void add_page_to_lru_list(struct page *page,
 				struct lruvec *lruvec, enum lru_list lru)
 {
 	int nr_pages = hpage_nr_pages(page);
+
+	if (lru_gen_add_page(lruvec, page, false))
+		return;
+
 	mem_cgroup_update_lru_size(lruvec, lru, nr_pages);
 	list_add(&page->lru, &lruvec->lists[lru]);
+	__mod_zone_page_state(lruvec_zone(lruvec), NR_LRU_BASE + lru, nr_pages);
+}
+
+static __always_inline void add_page_to_lru_list_tail(struct page *page,
+				struct lruvec *lruvec, enum lru_list lru)
+{
+	int nr_pages = hpage_nr_pages(page);
+
+	if (lru_gen_add_page(lruvec, page, true))
+		return;
+
+	mem_cgroup_update_lru_size(lruvec, lru, nr_pages);
+	list_add_tail(&page->lru, &lruvec->lists[lru]);
 	__mod_zone_page_state(lruvec_zone(lruvec), NR_LRU_BASE + lru, nr_pages);
 }
 
@@ -35,6 +154,10 @@ static __always_inline void del_page_from_lru_list(struct page *page,
 				struct lruvec *lruvec, enum lru_list lru)
 {
 	int nr_pages = hpage_nr_pages(page);
+
+	if (lru_gen_del_page(lruvec, page, false))
+		return;
+
 	mem_cgroup_update_lru_size(lruvec, lru, -nr_pages);
 	list_del(&page->lru);
 	__mod_zone_page_state(lruvec_zone(lruvec), NR_LRU_BASE + lru, -nr_pages);

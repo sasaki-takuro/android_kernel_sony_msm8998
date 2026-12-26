@@ -4233,6 +4233,7 @@ static int alloc_mem_cgroup_per_zone_info(struct mem_cgroup *memcg, int node)
 		mz->usage_in_excess = 0;
 		mz->on_tree = false;
 		mz->memcg = memcg;
+		lru_gen_init_memcg_lruvec(&mz->lruvec, memcg);
 	}
 	memcg->nodeinfo[node] = pn;
 	return 0;
@@ -4268,6 +4269,8 @@ static struct mem_cgroup *mem_cgroup_alloc(void)
 	if (memcg->id.id < 0)
 		goto out_free_stat;
 
+	lru_gen_init_memcg(memcg);
+
 	return memcg;
 
 out_free_stat:
@@ -4292,6 +4295,7 @@ static void __mem_cgroup_free(struct mem_cgroup *memcg)
 {
 	int node;
 
+	lru_gen_exit_memcg(memcg);
 	mem_cgroup_remove_from_trees(memcg);
 
 	for_each_node(node)
@@ -4373,8 +4377,10 @@ mem_cgroup_css_online(struct cgroup_subsys_state *css)
 	mem_cgroup_id_get(mem_cgroup_from_css(css));
 	css_get(css);
 
-	if (!parent)
+	if (!parent) {
+		lru_gen_online_memcg(memcg);
 		return 0;
+	}
 
 	mutex_lock(&memcg_create_mutex);
 
@@ -4419,6 +4425,7 @@ mem_cgroup_css_online(struct cgroup_subsys_state *css)
 	 * reading the memcg members.
 	 */
 	smp_store_release(&memcg->initialized, 1);
+	lru_gen_online_memcg(memcg);
 
 	return 0;
 }
@@ -4445,6 +4452,7 @@ static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
 	memcg_deactivate_kmem(memcg);
 
 	wb_memcg_offline(memcg);
+	lru_gen_offline_memcg(memcg);
 
 	mem_cgroup_id_put(memcg);
 }
@@ -4454,6 +4462,7 @@ static void mem_cgroup_css_released(struct cgroup_subsys_state *css)
 	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
 
 	invalidate_reclaim_iterators(memcg);
+	lru_gen_release_memcg(memcg);
 }
 
 static void mem_cgroup_css_free(struct cgroup_subsys_state *css)
@@ -5150,6 +5159,30 @@ static void mem_cgroup_move_task(void)
 }
 #endif
 
+#ifdef CONFIG_LRU_GEN
+static void mem_cgroup_attach(struct cgroup_taskset *tset)
+{
+	struct cgroup_subsys_state *css;
+	struct task_struct *task;
+
+	cgroup_taskset_for_each(task, css, tset) {
+		struct mm_struct *mm;
+
+		if (task->flags & PF_KTHREAD)
+			continue;
+
+		mm = get_task_mm(task);
+		if (!mm)
+			continue;
+
+		if (rcu_access_pointer(mm->owner) == task)
+			lru_gen_migrate_mm(mm);
+
+		mmput_async(mm);
+	}
+}
+#endif
+
 /*
  * Cgroup retains root cgroups across [un]mount cycles making it necessary
  * to verify whether we're attached to the default hierarchy on each mount
@@ -5359,6 +5392,9 @@ struct cgroup_subsys memory_cgrp_subsys = {
 	.css_reset = mem_cgroup_css_reset,
 	.can_attach = mem_cgroup_can_attach,
 	.cancel_attach = mem_cgroup_cancel_attach,
+#ifdef CONFIG_LRU_GEN
+	.attach = mem_cgroup_attach,
+#endif
 	.post_attach = mem_cgroup_move_task,
 	.bind = mem_cgroup_bind,
 	.dfl_cftypes = memory_files,
