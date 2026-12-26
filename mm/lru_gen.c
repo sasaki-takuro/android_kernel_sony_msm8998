@@ -75,6 +75,7 @@ void lru_gen_init_zone(struct zone *zone)
 	{
 		int gen;
 
+		zone->lruvec.zone = zone;
 		spin_lock_init(&zone->memcg_lru.lock);
 		zone->memcg_lru.nr_memcgs = 0;
 		for (gen = 0; gen < MAX_NR_GENS; gen++)

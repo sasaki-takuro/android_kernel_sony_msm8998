@@ -1656,7 +1656,8 @@ putback_inactive_pages(struct lruvec *lruvec, struct list_head *page_list)
 
 		SetPageLRU(page);
 		lru = page_lru(page);
-		add_page_to_lru_list(page, lruvec, lru);
+		if (!lru_gen_putback_page(lruvec, page))
+			add_page_to_lru_list(page, lruvec, lru);
 
 		file = is_file_lru(lru);
 		if (IS_ENABLED(CONFIG_ZCACHE))

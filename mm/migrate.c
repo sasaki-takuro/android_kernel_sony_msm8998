@@ -635,6 +635,21 @@ void migrate_page_copy(struct page *newpage, struct page *page)
 		SetPageUnevictable(newpage);
 	if (PageWorkingset(page))
 		SetPageWorkingset(newpage);
+#ifdef CONFIG_LRU_GEN
+	if (READ_ONCE(page->flags) & LRU_REFS_MASK) {
+		unsigned long refs = READ_ONCE(page->flags) & LRU_REFS_MASK;
+		unsigned long old_flags = READ_ONCE(newpage->flags);
+
+		for (;;) {
+			unsigned long new_flags = (old_flags & ~LRU_REFS_MASK) | refs;
+			unsigned long prev = cmpxchg(&newpage->flags, old_flags, new_flags);
+
+			if (prev == old_flags)
+				break;
+			old_flags = prev;
+		}
+	}
+#endif
 	if (PageChecked(page))
 		SetPageChecked(newpage);
 	if (PageMappedToDisk(page))
