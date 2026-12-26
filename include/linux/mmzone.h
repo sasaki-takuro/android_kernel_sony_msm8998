@@ -336,6 +336,8 @@ struct lru_gen_mm_state {
 	wait_queue_head_t wait;
 	/* the number of concurrent page table walkers */
 	int nr_walkers;
+	/* cumulative page table walk statistics */
+	unsigned long stats[NR_MM_STATS];
 };
 
 #ifdef CONFIG_MEMCG
@@ -355,10 +357,16 @@ struct lru_gen_memcg {
 #endif
 
 DECLARE_STATIC_KEY_FALSE(lru_gen_enabled_key);
+DECLARE_STATIC_KEY_FALSE(lru_gen_mm_walk_key);
 
 static inline bool lru_gen_enabled(void)
 {
 	return static_branch_unlikely(&lru_gen_enabled_key);
+}
+
+static inline bool lru_gen_mm_walk_enabled(void)
+{
+	return static_branch_unlikely(&lru_gen_mm_walk_key);
 }
 
 extern unsigned long lru_gen_min_ttl;
@@ -386,6 +394,11 @@ static inline void lru_gen_migrate_mm(struct mm_struct *mm)
 #else /* !CONFIG_LRU_GEN */
 
 static inline bool lru_gen_enabled(void)
+{
+	return false;
+}
+
+static inline bool lru_gen_mm_walk_enabled(void)
 {
 	return false;
 }
