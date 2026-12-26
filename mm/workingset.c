@@ -12,6 +12,7 @@
 #include <linux/swap.h>
 #include <linux/fs.h>
 #include <linux/mm.h>
+#include <linux/mm_inline.h>
 
 /*
  *		Double CLOCK lists
@@ -152,16 +153,184 @@
  * refault distance will immediately activate the refaulting page.
  */
 
+#ifdef CONFIG_LRU_GEN
+/*
+ * Reserve 1 tag bit immediately above RADIX_TREE_EXCEPTIONAL_SHIFT so legacy
+ * shadows (tag=0) and MGLRU file shadows (tag=1) never collide across runtime
+ * enabled (0x0 <-> 0x1) transitions.
+ */
+#define SHADOW_TAG_SHIFT	1
+#define LRU_GEN_TIER_SHIFT	2
+
+#define LRU_GEN_SHADOW_META_BITS	\
+	(RADIX_TREE_EXCEPTIONAL_SHIFT + SHADOW_TAG_SHIFT + \
+	 ZONES_SHIFT + NODES_SHIFT + MEM_CGROUP_ID_SHIFT + LRU_GEN_TIER_SHIFT)
+#define LRU_GEN_SHADOW_SEQ_MASK		(~0UL >> LRU_GEN_SHADOW_META_BITS)
+
+static void *lru_gen_pack_shadow(unsigned long seq, int tier,
+				 unsigned short memcgid, struct zone *zone)
+{
+	unsigned long entry = seq;
+
+	BUILD_BUG_ON(MAX_NR_TIERS > (1U << LRU_GEN_TIER_SHIFT));
+	BUILD_BUG_ON(BITS_PER_LONG <= LRU_GEN_SHADOW_META_BITS + 4);
+
+	entry = (entry << LRU_GEN_TIER_SHIFT) |
+		((unsigned long)tier & ((1UL << LRU_GEN_TIER_SHIFT) - 1));
+#if MEM_CGROUP_ID_SHIFT > 0
+	entry = (entry << MEM_CGROUP_ID_SHIFT) | memcgid;
+#endif
+	entry = (entry << NODES_SHIFT) | zone_to_nid(zone);
+	entry = (entry << ZONES_SHIFT) | zone_idx(zone);
+	entry = (entry << SHADOW_TAG_SHIFT) | 1UL;
+	entry = (entry << RADIX_TREE_EXCEPTIONAL_SHIFT);
+
+	return (void *)(entry | RADIX_TREE_EXCEPTIONAL_ENTRY);
+}
+
+static bool lru_gen_unpack_shadow(void *shadow, struct zone **zonep,
+				  unsigned short *memcgidp, int *tierp,
+				  unsigned long *seqp)
+{
+	unsigned long entry = (unsigned long)shadow;
+	int zid, nid;
+
+	entry >>= RADIX_TREE_EXCEPTIONAL_SHIFT;
+	if (!(entry & 1UL))
+		return false;
+	entry >>= SHADOW_TAG_SHIFT;
+
+	zid = entry & ((1UL << ZONES_SHIFT) - 1);
+	entry >>= ZONES_SHIFT;
+	nid = entry & ((1UL << NODES_SHIFT) - 1);
+	entry >>= NODES_SHIFT;
+
+	if (nid >= nr_node_ids || !node_online(nid) || zid >= MAX_NR_ZONES)
+		return false;
+
+#if MEM_CGROUP_ID_SHIFT > 0
+	*memcgidp = entry & ((1UL << MEM_CGROUP_ID_SHIFT) - 1);
+	entry >>= MEM_CGROUP_ID_SHIFT;
+#else
+	*memcgidp = 0;
+#endif
+	*tierp = entry & ((1UL << LRU_GEN_TIER_SHIFT) - 1);
+	entry >>= LRU_GEN_TIER_SHIFT;
+
+	*seqp = entry;
+	*zonep = NODE_DATA(nid)->node_zones + zid;
+	return true;
+}
+
+static void *lru_gen_eviction(struct page *page)
+{
+	struct zone *zone = page_zone(page);
+	struct mem_cgroup *memcg = page_memcg(page);
+	struct lruvec *lruvec;
+	struct lru_gen_struct *lrugen;
+	unsigned long min_seq;
+	unsigned short memcgid = 0;
+	int type = page_is_file_cache(page);
+	int refs, tier, hist;
+
+	/* Phase 2 handles file cache workingset refault only. */
+	if (!type)
+		return NULL;
+
+	if (!mem_cgroup_disabled()) {
+		if (unlikely(!memcg))
+			return NULL;
+		memcgid = mem_cgroup_id(memcg);
+	}
+
+	lruvec = mem_cgroup_zone_lruvec(zone, memcg);
+	lrugen = &lruvec->lrugen;
+	if (!READ_ONCE(lrugen->enabled))
+		return NULL;
+
+	refs = lru_gen_page_refs(page);
+	tier = lru_tier_from_refs(refs);
+	min_seq = READ_ONCE(lrugen->min_seq[type]);
+	hist = lru_hist_from_seq(min_seq);
+
+	atomic_long_add(hpage_nr_pages(page),
+			&lrugen->evicted[hist][type][tier]);
+
+	return lru_gen_pack_shadow(min_seq, tier, memcgid, zone);
+}
+
+static void lru_gen_refault(struct page *page, void *shadow)
+{
+	struct zone *zone;
+	struct mem_cgroup *memcg = NULL;
+	struct lruvec *lruvec;
+	struct lru_gen_struct *lrugen;
+	unsigned short memcgid;
+	unsigned long token_seq, min_seq, delta;
+	int tier, hist;
+	int type = page_is_file_cache(page);
+
+	if (!type)
+		return;
+
+	if (!lru_gen_unpack_shadow(shadow, &zone, &memcgid, &tier, &token_seq))
+		return;
+
+	inc_zone_state(zone, WORKINGSET_REFAULT);
+
+	rcu_read_lock();
+#ifdef CONFIG_MEMCG
+	if (!mem_cgroup_disabled()) {
+		memcg = mem_cgroup_from_id(memcgid);
+		if (!memcg || !memcg->nodeinfo[zone_to_nid(zone)])
+			goto unlock;
+	}
+#endif
+
+	lruvec = mem_cgroup_zone_lruvec(zone, memcg);
+	lrugen = &lruvec->lrugen;
+	if (!READ_ONCE(lrugen->enabled))
+		goto unlock;
+
+	min_seq = READ_ONCE(lrugen->min_seq[type]);
+	delta = (min_seq - token_seq) & LRU_GEN_SHADOW_SEQ_MASK;
+	if (delta >= MIN_NR_GENS)
+		goto unlock;
+
+	hist = lru_hist_from_seq(min_seq);
+	atomic_long_add(hpage_nr_pages(page),
+			&lrugen->refaulted[hist][type][tier]);
+	SetPageWorkingset(page);
+	inc_zone_state(zone, WORKINGSET_ACTIVATE);
+unlock:
+	rcu_read_unlock();
+}
+#else /* !CONFIG_LRU_GEN */
+#define SHADOW_TAG_SHIFT	0
+
+static inline void *lru_gen_eviction(struct page *page)
+{
+	return NULL;
+}
+
+static inline void lru_gen_refault(struct page *page, void *shadow)
+{
+}
+#endif /* CONFIG_LRU_GEN */
+
 static void *pack_shadow(unsigned long eviction, struct zone *zone)
 {
 	eviction = (eviction << NODES_SHIFT) | zone_to_nid(zone);
 	eviction = (eviction << ZONES_SHIFT) | zone_idx(zone);
+#ifdef CONFIG_LRU_GEN
+	eviction = (eviction << SHADOW_TAG_SHIFT);
+#endif
 	eviction = (eviction << RADIX_TREE_EXCEPTIONAL_SHIFT);
 
 	return (void *)(eviction | RADIX_TREE_EXCEPTIONAL_ENTRY);
 }
 
-static void unpack_shadow(void *shadow,
+static bool unpack_shadow(void *shadow,
 			  struct zone **zone,
 			  unsigned long *distance)
 {
@@ -172,6 +341,11 @@ static void unpack_shadow(void *shadow,
 	int zid, nid;
 
 	entry >>= RADIX_TREE_EXCEPTIONAL_SHIFT;
+#ifdef CONFIG_LRU_GEN
+	if (entry & 1UL)
+		return false;
+	entry >>= SHADOW_TAG_SHIFT;
+#endif
 	zid = entry & ((1UL << ZONES_SHIFT) - 1);
 	entry >>= ZONES_SHIFT;
 	nid = entry & ((1UL << NODES_SHIFT) - 1);
@@ -181,7 +355,7 @@ static void unpack_shadow(void *shadow,
 	*zone = NODE_DATA(nid)->node_zones + zid;
 
 	refault = atomic_long_read(&(*zone)->inactive_age);
-	mask = ~0UL >> (NODES_SHIFT + ZONES_SHIFT +
+	mask = ~0UL >> (NODES_SHIFT + ZONES_SHIFT + SHADOW_TAG_SHIFT +
 			RADIX_TREE_EXCEPTIONAL_SHIFT);
 	/*
 	 * The unsigned subtraction here gives an accurate distance
@@ -200,6 +374,7 @@ static void unpack_shadow(void *shadow,
 	 * list is not a problem.
 	 */
 	*distance = (refault - eviction) & mask;
+	return true;
 }
 
 /**
@@ -215,32 +390,45 @@ void *workingset_eviction(struct address_space *mapping, struct page *page)
 	struct zone *zone = page_zone(page);
 	unsigned long eviction;
 
+	if (lru_gen_enabled()) {
+		void *shadow = lru_gen_eviction(page);
+
+		if (shadow)
+			return shadow;
+	}
+
 	eviction = atomic_long_inc_return(&zone->inactive_age);
 	return pack_shadow(eviction, zone);
 }
 
 /**
  * workingset_refault - evaluate the refault of a previously evicted page
+ * @page: the freshly allocated replacement page
  * @shadow: shadow entry of the evicted page
  *
  * Calculates and evaluates the refault distance of the previously
  * evicted page in the context of the zone it was allocated in.
- *
- * Returns %true if the page should be activated, %false otherwise.
  */
-bool workingset_refault(void *shadow)
+void workingset_refault(struct page *page, void *shadow)
 {
 	unsigned long refault_distance;
 	struct zone *zone;
 
-	unpack_shadow(shadow, &zone, &refault_distance);
+	if (lru_gen_enabled()) {
+		lru_gen_refault(page, shadow);
+		return;
+	}
+
+	if (!unpack_shadow(shadow, &zone, &refault_distance))
+		return;
+
 	inc_zone_state(zone, WORKINGSET_REFAULT);
 
 	if (refault_distance <= zone_page_state(zone, NR_ACTIVE_FILE)) {
 		inc_zone_state(zone, WORKINGSET_ACTIVATE);
-		return true;
+		SetPageActive(page);
+		workingset_activation(page);
 	}
-	return false;
 }
 
 /**
@@ -249,6 +437,9 @@ bool workingset_refault(void *shadow)
  */
 void workingset_activation(struct page *page)
 {
+	if (lru_gen_enabled())
+		return;
+
 	atomic_long_inc(&page_zone(page)->inactive_age);
 }
 

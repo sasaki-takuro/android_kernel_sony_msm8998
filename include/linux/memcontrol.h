@@ -174,6 +174,9 @@ struct mem_cgroup_thresholds {
 	struct mem_cgroup_threshold_ary *spare;
 };
 
+#define MEM_CGROUP_ID_SHIFT	16
+#define MEM_CGROUP_ID_MAX	((1U << MEM_CGROUP_ID_SHIFT) - 1)
+
 struct mem_cgroup_id {
 	int id;
 	atomic_t ref;
@@ -327,6 +330,12 @@ static inline
 struct mem_cgroup *mem_cgroup_from_css(struct cgroup_subsys_state *css){
 	return css ? container_of(css, struct mem_cgroup, css) : NULL;
 }
+
+static inline unsigned short mem_cgroup_id(struct mem_cgroup *memcg)
+{
+	return memcg ? memcg->id.id : 0;
+}
+struct mem_cgroup *mem_cgroup_from_id(unsigned short id);
 
 struct mem_cgroup *mem_cgroup_iter(struct mem_cgroup *,
 				   struct mem_cgroup *,
@@ -522,6 +531,19 @@ void mem_cgroup_split_huge_fixup(struct page *head);
 
 #else /* CONFIG_MEMCG */
 struct mem_cgroup;
+
+#define MEM_CGROUP_ID_SHIFT	0
+#define MEM_CGROUP_ID_MAX	0
+
+static inline unsigned short mem_cgroup_id(struct mem_cgroup *memcg)
+{
+	return 0;
+}
+
+static inline struct mem_cgroup *mem_cgroup_from_id(unsigned short id)
+{
+	return NULL;
+}
 
 static inline void mem_cgroup_events(struct mem_cgroup *memcg,
 				     enum mem_cgroup_events_index idx,
