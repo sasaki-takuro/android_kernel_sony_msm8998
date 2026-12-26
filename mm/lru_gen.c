@@ -18,6 +18,16 @@
 #include <linux/rcupdate.h>
 #include <linux/spinlock.h>
 #include <linux/log2.h>
+#include <linux/ctype.h>
+#include <linux/init.h>
+#include <linux/kobject.h>
+#include <linux/sysfs.h>
+#ifdef CONFIG_DEBUG_FS
+#include <linux/debugfs.h>
+#include <linux/fs.h>
+#include <linux/seq_file.h>
+#include <linux/cgroup.h>
+#endif
 
 DEFINE_STATIC_KEY_FALSE(lru_gen_enabled_key);
 EXPORT_SYMBOL_GPL(lru_gen_enabled_key);
@@ -351,3 +361,210 @@ void lru_gen_exit_memcg(struct mem_cgroup *memcg)
 	VM_WARN_ON_ONCE(memcg->mm_list.nr_mms);
 }
 #endif /* CONFIG_MEMCG */
+
+/******************************************************************************
+ *                          sysfs interface
+ ******************************************************************************/
+
+static ssize_t show_min_ttl(struct kobject *kobj,
+			    struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n",
+			  jiffies_to_msecs(READ_ONCE(lru_gen_min_ttl)));
+}
+
+static ssize_t store_min_ttl(struct kobject *kobj,
+			     struct kobj_attribute *attr,
+			     const char *buf, size_t len)
+{
+	unsigned int msecs;
+
+	if (kstrtouint(buf, 0, &msecs))
+		return -EINVAL;
+
+	WRITE_ONCE(lru_gen_min_ttl, msecs_to_jiffies(msecs));
+
+	return len;
+}
+
+static struct kobj_attribute lru_gen_min_ttl_attr =
+	__ATTR(min_ttl_ms, 0644, show_min_ttl, store_min_ttl);
+
+static ssize_t show_enabled(struct kobject *kobj,
+			    struct kobj_attribute *attr, char *buf)
+{
+	unsigned int caps = 0;
+
+	if (lru_gen_enabled())
+		caps |= BIT(LRU_GEN_CORE);
+
+	return sysfs_emit(buf, "0x%04x\n", caps);
+}
+
+static ssize_t store_enabled(struct kobject *kobj,
+			     struct kobj_attribute *attr,
+			     const char *buf, size_t len)
+{
+	long caps;
+
+	if (!len)
+		return -EINVAL;
+
+	if (tolower(*buf) == 'n')
+		caps = 0;
+	else if (tolower(*buf) == 'y')
+		caps = LRU_GEN_CAPS_MASK;
+	else if (kstrtol(buf, 0, &caps))
+		return -EINVAL;
+
+	if (caps < 0 || (caps & ~LRU_GEN_CAPS_MASK))
+		return -EINVAL;
+
+	/*
+	 * Phase 1 safety guard: the core aging/eviction engine is not yet
+	 * implemented, so keep the static key disabled and reject non-zero
+	 * transitions while allowing idempotent writes of 0 / 'n'.
+	 */
+	if (caps) {
+		pr_info_once("lru_gen: runtime enable not supported in Phase 1\n");
+		return -EOPNOTSUPP;
+	}
+
+	return len;
+}
+
+static struct kobj_attribute lru_gen_enabled_attr =
+	__ATTR(enabled, 0644, show_enabled, store_enabled);
+
+static struct attribute *lru_gen_attrs[] = {
+	&lru_gen_min_ttl_attr.attr,
+	&lru_gen_enabled_attr.attr,
+	NULL
+};
+
+static struct attribute_group lru_gen_attr_group = {
+	.name = "lru_gen",
+	.attrs = lru_gen_attrs,
+};
+
+/******************************************************************************
+ *                          debugfs interface
+ ******************************************************************************/
+
+#ifdef CONFIG_DEBUG_FS
+static void lru_gen_show_lruvec(struct seq_file *m,
+				struct mem_cgroup *memcg,
+				struct zone *zone)
+{
+	struct lruvec *lruvec = lru_gen_get_lruvec(memcg, zone);
+	struct lru_gen_mm_list *mm_list = lru_gen_get_mm_list(memcg);
+	unsigned long max_seq, min_seq;
+	unsigned long timestamps[MAX_NR_GENS];
+	long nr_pages[MAX_NR_GENS][ANON_AND_FILE];
+	unsigned long nr_mms;
+	unsigned long seq;
+	bool enabled;
+	int gen;
+
+	lruvec_lock_irq(lruvec);
+	max_seq = lruvec->lrugen.max_seq;
+	min_seq = min(lruvec->lrugen.min_seq[0], lruvec->lrugen.min_seq[1]);
+	enabled = lruvec->lrugen.enabled;
+	for (gen = 0; gen < MAX_NR_GENS; gen++) {
+		timestamps[gen] = lruvec->lrugen.timestamps[gen];
+		nr_pages[gen][0] = lruvec->lrugen.nr_pages[gen][0];
+		nr_pages[gen][1] = lruvec->lrugen.nr_pages[gen][1];
+	}
+	lruvec_unlock_irq(lruvec);
+
+	nr_mms = READ_ONCE(mm_list->nr_mms);
+
+	seq_printf(m, " node %5d zone %2d (%s) mms %lu enabled %d\n",
+		   zone_to_nid(zone), zone_id(zone), zone->name,
+		   nr_mms, enabled);
+
+	for (seq = min_seq; seq <= max_seq && seq - min_seq < MAX_NR_GENS; seq++) {
+		unsigned int age_ms;
+
+		gen = lru_gen_from_seq(seq);
+		age_ms = jiffies_to_msecs(jiffies - timestamps[gen]);
+		seq_printf(m, " %10lu %10u %10ld %10ld\n",
+			   seq, age_ms, nr_pages[gen][0], nr_pages[gen][1]);
+	}
+}
+
+static int lru_gen_show(struct seq_file *m, void *v)
+{
+	struct zone *zone;
+
+#ifdef CONFIG_MEMCG
+	if (!mem_cgroup_disabled()) {
+		struct mem_cgroup *memcg = NULL;
+		char path[256];
+
+		while ((memcg = mem_cgroup_iter(NULL, memcg, NULL)) != NULL) {
+			struct cgroup *cgrp = memcg->css.cgroup;
+			int sz = -1;
+
+			if (cgrp && cgrp->kn)
+				sz = cgroup_path(cgrp, path, sizeof(path));
+			if (sz < 0 || sz >= sizeof(path))
+				strlcpy(path, "<unknown>", sizeof(path));
+
+			seq_printf(m, "memcg %5d %s\n", memcg->id.id, path);
+
+			for_each_populated_zone(zone)
+				lru_gen_show_lruvec(m, memcg, zone);
+		}
+		return 0;
+	}
+#endif
+
+	seq_puts(m, "memcg     0 /\n");
+	for_each_populated_zone(zone)
+		lru_gen_show_lruvec(m, NULL, zone);
+
+	return 0;
+}
+
+static ssize_t lru_gen_write(struct file *file, const char __user *src,
+			     size_t len, loff_t *pos)
+{
+	/*
+	 * Phase 1 safety guard: manual aging/eviction debugfs commands
+	 * are not supported until Phase 2 implements the core engine.
+	 */
+	return -EOPNOTSUPP;
+}
+
+static int lru_gen_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, lru_gen_show, inode->i_private);
+}
+
+static const struct file_operations lru_gen_debugfs_fops = {
+	.open		= lru_gen_open,
+	.read		= seq_read,
+	.write		= lru_gen_write,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+#endif /* CONFIG_DEBUG_FS */
+
+static int __init init_lru_gen(void)
+{
+	if (IS_ENABLED(CONFIG_LRU_GEN_ENABLED))
+		pr_info("lru_gen: CONFIG_LRU_GEN_ENABLED requested, keeping disabled in Phase 1\n");
+
+	if (sysfs_create_group(mm_kobj, &lru_gen_attr_group))
+		pr_err("lru_gen: failed to create sysfs group\n");
+
+#ifdef CONFIG_DEBUG_FS
+	if (!debugfs_create_file("lru_gen", 0644, NULL, NULL,
+				 &lru_gen_debugfs_fops))
+		pr_err("lru_gen: failed to create debugfs entry\n");
+#endif
+
+	return 0;
+}
+late_initcall(init_lru_gen);
