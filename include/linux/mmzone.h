@@ -790,6 +790,45 @@ static inline struct zone *lruvec_zone(struct lruvec *lruvec)
 #endif
 }
 
+static inline struct pglist_data *lruvec_pgdat(struct lruvec *lruvec)
+{
+	return lruvec_zone(lruvec)->zone_pgdat;
+}
+
+static inline spinlock_t *lruvec_lockptr(struct lruvec *lruvec)
+{
+	return &lruvec_zone(lruvec)->lru_lock;
+}
+
+static inline void lruvec_lock(struct lruvec *lruvec)
+{
+	spin_lock(&lruvec_zone(lruvec)->lru_lock);
+}
+
+static inline void lruvec_unlock(struct lruvec *lruvec)
+{
+	spin_unlock(&lruvec_zone(lruvec)->lru_lock);
+}
+
+static inline void lruvec_lock_irq(struct lruvec *lruvec)
+{
+	spin_lock_irq(&lruvec_zone(lruvec)->lru_lock);
+}
+
+static inline void lruvec_unlock_irq(struct lruvec *lruvec)
+{
+	spin_unlock_irq(&lruvec_zone(lruvec)->lru_lock);
+}
+
+#define lruvec_lock_irqsave(lruvec, flags) \
+	spin_lock_irqsave(&lruvec_zone(lruvec)->lru_lock, flags)
+
+static inline void lruvec_unlock_irqrestore(struct lruvec *lruvec,
+					    unsigned long flags)
+{
+	spin_unlock_irqrestore(&lruvec_zone(lruvec)->lru_lock, flags);
+}
+
 #ifdef CONFIG_HAVE_MEMORY_PRESENT
 void memory_present(int nid, unsigned long start, unsigned long end);
 #else

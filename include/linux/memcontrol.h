@@ -382,6 +382,17 @@ static inline bool mem_cgroup_lruvec_online(struct lruvec *lruvec)
 	return !!(memcg->css.flags & CSS_ONLINE);
 }
 
+static inline struct mem_cgroup *lruvec_memcg(struct lruvec *lruvec)
+{
+	struct mem_cgroup_per_zone *mz;
+
+	if (mem_cgroup_disabled())
+		return NULL;
+
+	mz = container_of(lruvec, struct mem_cgroup_per_zone, lruvec);
+	return mz->memcg;
+}
+
 static inline
 unsigned long mem_cgroup_get_lru_size(struct lruvec *lruvec, enum lru_list lru)
 {
@@ -601,6 +612,11 @@ mem_cgroup_inactive_anon_is_low(struct lruvec *lruvec)
 static inline bool mem_cgroup_lruvec_online(struct lruvec *lruvec)
 {
 	return true;
+}
+
+static inline struct mem_cgroup *lruvec_memcg(struct lruvec *lruvec)
+{
+	return NULL;
 }
 
 static inline unsigned long
