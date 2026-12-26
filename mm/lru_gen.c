@@ -1089,7 +1089,7 @@ void lru_gen_shrink_lruvec(struct lruvec *lruvec, int swappiness,
 	total_pages = anon_pages + file_pages;
 	*lru_pages = total_pages;
 
-	if (!total_pages)
+	if (!total_pages || sc->nr_reclaimed >= sc->nr_to_reclaim)
 		return;
 
 	if (!sc->may_swap || get_nr_swap_pages() <= 0) {
@@ -1142,11 +1142,8 @@ void lru_gen_shrink_lruvec(struct lruvec *lruvec, int swappiness,
 		if (!reclaimed && !batch_scanned) {
 			if (++stall_count >= MAX_NR_GENS)
 				break;
-			age_lruvec(lruvec, can_swap);
 		} else {
 			stall_count = 0;
-			if (batch_scanned && !reclaimed)
-				age_lruvec(lruvec, can_swap);
 		}
 
 		if (fatal_signal_pending(current))

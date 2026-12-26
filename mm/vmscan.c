@@ -3293,6 +3293,10 @@ static bool kswapd_shrink_zone(struct zone *zone,
 		clear_bit(ZONE_DIRTY, &zone->flags);
 	}
 
+	if (lru_gen_enabled())
+		return sc->nr_reclaimed >= sc->nr_to_reclaim ||
+		       sc->nr_scanned >= sc->nr_to_reclaim;
+
 	return sc->nr_scanned >= sc->nr_to_reclaim;
 }
 
