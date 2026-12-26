@@ -140,9 +140,107 @@ extern unsigned long highest_memmap_pfn;
 /*
  * in mm/vmscan.c:
  */
+struct scan_control {
+	/* How many pages shrink_list() should reclaim */
+	unsigned long nr_to_reclaim;
+
+	/* This context's GFP mask */
+	gfp_t gfp_mask;
+
+	/* Allocation order */
+	int order;
+
+	/*
+	 * Nodemask of nodes allowed by the caller. If NULL, all nodes
+	 * are scanned.
+	 */
+	nodemask_t	*nodemask;
+
+	/*
+	 * The memory cgroup that hit its limit and as a result is the
+	 * primary target of this reclaim invocation.
+	 */
+	struct mem_cgroup *target_mem_cgroup;
+
+	/* Scan (total_size >> priority) pages at once */
+	int priority;
+
+	unsigned int may_writepage:1;
+
+	/* Can mapped pages be reclaimed? */
+	unsigned int may_unmap:1;
+
+	/* Can pages be swapped as part of reclaim? */
+	unsigned int may_swap:1;
+
+	/* Can cgroups be reclaimed below their normal consumption range? */
+	unsigned int may_thrash:1;
+
+	unsigned int hibernation_mode:1;
+
+	/* One of the zones is ready for compaction */
+	unsigned int compaction_ready:1;
+
+	/* Incremented by the number of inactive pages that were scanned */
+	unsigned long nr_scanned;
+
+	/* Number of pages freed so far during a call to shrink_zones() */
+	unsigned long nr_reclaimed;
+
+	/*
+	 * Reclaim pages from a vma. If the page is shared by other tasks
+	 * it is zapped from a vma without reclaim so it ends up remaining
+	 * on memory until last task zap it.
+	 */
+	struct vm_area_struct *target_vma;
+};
+
 extern int isolate_lru_page(struct page *page);
 extern void putback_lru_page(struct page *page);
 extern bool zone_reclaimable(struct zone *zone);
+
+#ifdef CONFIG_LRU_GEN
+extern unsigned long vmscan_shrink_page_list(struct list_head *page_list,
+					     struct zone *zone,
+					     struct scan_control *sc,
+					     unsigned long *ret_nr_dirty,
+					     unsigned long *ret_nr_unqueued_dirty,
+					     unsigned long *ret_nr_congested,
+					     unsigned long *ret_nr_writeback,
+					     unsigned long *ret_nr_immediate);
+extern void vmscan_putback_inactive_pages(struct lruvec *lruvec,
+					  struct list_head *page_list);
+extern int vmscan_too_many_isolated(struct zone *zone, int file,
+				    struct scan_control *sc, int safe);
+extern unsigned long vmscan_shrink_slab(gfp_t gfp_mask, int nid,
+					struct mem_cgroup *memcg,
+					unsigned long nr_scanned,
+					unsigned long nr_eligible);
+extern int vmscan_current_may_throttle(void);
+extern bool vmscan_should_continue_reclaim(struct zone *zone,
+					   unsigned long nr_reclaimed,
+					   unsigned long nr_scanned,
+					   struct scan_control *sc);
+
+extern bool lru_gen_shrink_zone(struct zone *zone, struct scan_control *sc,
+				bool is_classzone);
+extern void lru_gen_shrink_lruvec(struct lruvec *lruvec, int swappiness,
+				  struct scan_control *sc,
+				  unsigned long *lru_pages);
+#else
+static inline bool lru_gen_shrink_zone(struct zone *zone,
+				       struct scan_control *sc,
+				       bool is_classzone)
+{
+	return false;
+}
+
+static inline void lru_gen_shrink_lruvec(struct lruvec *lruvec, int swappiness,
+					 struct scan_control *sc,
+					 unsigned long *lru_pages)
+{
+}
+#endif
 
 /*
  * in mm/rmap.c:

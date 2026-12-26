@@ -347,6 +347,8 @@ struct lru_gen_memcg {
 	struct list_head fifo[MAX_NR_GENS];
 	/* serialize fifo modifications */
 	spinlock_t lock;
+	/* current draining bucket cursor for fair round-robin traversal */
+	int gen;
 	/* number of lruvecs linked in this zone's memcg_lru */
 	unsigned long nr_memcgs;
 };

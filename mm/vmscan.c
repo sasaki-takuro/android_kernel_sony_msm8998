@@ -59,61 +59,6 @@
 #define CREATE_TRACE_POINTS
 #include <trace/events/vmscan.h>
 
-struct scan_control {
-	/* How many pages shrink_list() should reclaim */
-	unsigned long nr_to_reclaim;
-
-	/* This context's GFP mask */
-	gfp_t gfp_mask;
-
-	/* Allocation order */
-	int order;
-
-	/*
-	 * Nodemask of nodes allowed by the caller. If NULL, all nodes
-	 * are scanned.
-	 */
-	nodemask_t	*nodemask;
-
-	/*
-	 * The memory cgroup that hit its limit and as a result is the
-	 * primary target of this reclaim invocation.
-	 */
-	struct mem_cgroup *target_mem_cgroup;
-
-	/* Scan (total_size >> priority) pages at once */
-	int priority;
-
-	unsigned int may_writepage:1;
-
-	/* Can mapped pages be reclaimed? */
-	unsigned int may_unmap:1;
-
-	/* Can pages be swapped as part of reclaim? */
-	unsigned int may_swap:1;
-
-	/* Can cgroups be reclaimed below their normal consumption range? */
-	unsigned int may_thrash:1;
-
-	unsigned int hibernation_mode:1;
-
-	/* One of the zones is ready for compaction */
-	unsigned int compaction_ready:1;
-
-	/* Incremented by the number of inactive pages that were scanned */
-	unsigned long nr_scanned;
-
-	/* Number of pages freed so far during a call to shrink_zones() */
-	unsigned long nr_reclaimed;
-
-	/*
-	 * Reclaim pages from a vma. If the page is shared by other tasks
-	 * it is zapped from a vma without reclaim so it ends up remaining
-	 * on memory until last task zap it.
-	 */
-	struct vm_area_struct *target_vma;
-};
-
 #define lru_to_page(_head) (list_entry((_head)->prev, struct page, lru))
 
 #ifdef ARCH_HAS_PREFETCH
@@ -2341,6 +2286,11 @@ static void shrink_lruvec(struct lruvec *lruvec, int swappiness,
 	struct blk_plug plug;
 	bool scan_adjusted;
 
+	if (lru_gen_enabled()) {
+		lru_gen_shrink_lruvec(lruvec, swappiness, sc, lru_pages);
+		return;
+	}
+
 	get_scan_count(lruvec, swappiness, sc, nr, lru_pages);
 
 	/* Record the original scan target for proportional adjustments later */
@@ -2519,12 +2469,65 @@ static inline bool should_continue_reclaim(struct zone *zone,
 	}
 }
 
+#ifdef CONFIG_LRU_GEN
+unsigned long vmscan_shrink_page_list(struct list_head *page_list,
+				      struct zone *zone,
+				      struct scan_control *sc,
+				      unsigned long *ret_nr_dirty,
+				      unsigned long *ret_nr_unqueued_dirty,
+				      unsigned long *ret_nr_congested,
+				      unsigned long *ret_nr_writeback,
+				      unsigned long *ret_nr_immediate)
+{
+	return shrink_page_list(page_list, zone, sc, TTU_UNMAP,
+				ret_nr_dirty, ret_nr_unqueued_dirty,
+				ret_nr_congested, ret_nr_writeback,
+				ret_nr_immediate, false);
+}
+
+void vmscan_putback_inactive_pages(struct lruvec *lruvec,
+				   struct list_head *page_list)
+{
+	putback_inactive_pages(lruvec, page_list);
+}
+
+int vmscan_too_many_isolated(struct zone *zone, int file,
+			     struct scan_control *sc, int safe)
+{
+	return too_many_isolated(zone, file, sc, safe);
+}
+
+unsigned long vmscan_shrink_slab(gfp_t gfp_mask, int nid,
+				 struct mem_cgroup *memcg,
+				 unsigned long nr_scanned,
+				 unsigned long nr_eligible)
+{
+	return shrink_slab(gfp_mask, nid, memcg, nr_scanned, nr_eligible);
+}
+
+int vmscan_current_may_throttle(void)
+{
+	return current_may_throttle();
+}
+
+bool vmscan_should_continue_reclaim(struct zone *zone,
+				    unsigned long nr_reclaimed,
+				    unsigned long nr_scanned,
+				    struct scan_control *sc)
+{
+	return should_continue_reclaim(zone, nr_reclaimed, nr_scanned, sc);
+}
+#endif
+
 static bool shrink_zone(struct zone *zone, struct scan_control *sc,
 			bool is_classzone)
 {
 	struct reclaim_state *reclaim_state = current->reclaim_state;
 	unsigned long nr_reclaimed, nr_scanned;
 	bool reclaimable = false;
+
+	if (lru_gen_enabled())
+		return lru_gen_shrink_zone(zone, sc, is_classzone);
 
 	do {
 		struct mem_cgroup *root = sc->target_mem_cgroup;
@@ -3106,6 +3109,9 @@ unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
 static void age_active_anon(struct zone *zone, struct scan_control *sc)
 {
 	struct mem_cgroup *memcg;
+
+	if (lru_gen_enabled())
+		return;
 
 	if (!total_swap_pages)
 		return;
