@@ -227,6 +227,9 @@ extern bool lru_gen_shrink_zone(struct zone *zone, struct scan_control *sc,
 extern void lru_gen_shrink_lruvec(struct lruvec *lruvec, int swappiness,
 				  struct scan_control *sc,
 				  unsigned long *lru_pages);
+extern bool lru_gen_look_around(struct page *page, struct vm_area_struct *vma,
+				unsigned long address, pte_t *pte,
+				spinlock_t *ptl);
 #else
 static inline bool lru_gen_shrink_zone(struct zone *zone,
 				       struct scan_control *sc,
@@ -239,6 +242,15 @@ static inline void lru_gen_shrink_lruvec(struct lruvec *lruvec, int swappiness,
 					 struct scan_control *sc,
 					 unsigned long *lru_pages)
 {
+}
+
+static inline bool lru_gen_look_around(struct page *page,
+				       struct vm_area_struct *vma,
+				       unsigned long address, pte_t *pte,
+				       spinlock_t *ptl)
+{
+	pte_unmap_unlock(pte, ptl);
+	return false;
 }
 #endif
 

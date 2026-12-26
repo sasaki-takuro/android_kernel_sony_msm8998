@@ -54,6 +54,8 @@
 #define LRU_GEN_MIGRATE_BATCH		256
 #define LRU_GEN_FOLD_BATCH		64
 #define LRU_GEN_WALK_BATCH		64
+#define LRU_GEN_LOOK_AROUND_BATCH	LRU_GEN_WALK_BATCH
+#define LRU_GEN_LOOK_AROUND_SIZE	(LRU_GEN_LOOK_AROUND_BATCH << PAGE_SHIFT)
 #define LRU_GEN_MAX_SCAN_BATCH		(SWAP_CLUSTER_MAX * 4)
 
 DEFINE_STATIC_KEY_FALSE(lru_gen_enabled_key);
@@ -776,6 +778,76 @@ static void lru_gen_promote_batch(struct lru_gen_mm_walk *walk)
 		put_page(walk->batch[i]);
 }
 
+static bool lru_gen_scan_pte(struct lru_gen_mm_walk *walk,
+			     unsigned long addr, pte_t *pte,
+			     bool clear_max_gen,
+			     unsigned long *flush_start,
+			     unsigned long *flush_end)
+{
+	pte_t ptent = *pte;
+	unsigned long pfn;
+	struct page *page;
+	int gen;
+
+	if (pte_none(ptent) || !pte_present(ptent) || pte_special(ptent))
+		return false;
+#ifdef CONFIG_ARM64
+	if (!pte_valid(ptent) || unlikely(pte_cont(ptent)))
+		return false;
+#endif
+	pfn = pte_pfn(ptent);
+	if (pfn < walk->start_pfn || pfn >= walk->end_pfn)
+		return false;
+
+	if (clear_max_gen)
+		walk->mm_stats[MM_LEAF_TOTAL]++;
+
+	if (!pte_young(ptent)) {
+		if (clear_max_gen)
+			walk->mm_stats[MM_LEAF_OLD]++;
+		return false;
+	}
+
+	if (unlikely(!pfn_valid(pfn)))
+		return false;
+
+	page = compound_head(pfn_to_page(pfn));
+	if (unlikely(page_zone(page) != walk->zone))
+		return false;
+	if (!walk->can_swap && !page_is_file_cache(page))
+		return false;
+	if (!PageLRU(page) || PageUnevictable(page))
+		return false;
+	if (mem_cgroup_page_lruvec(page, walk->zone) != walk->lruvec)
+		return false;
+
+	gen = page_lru_gen(page);
+	if (gen < 0)
+		return false;
+	if (!clear_max_gen && gen == walk->max_gen)
+		return false;
+
+	if (!ptep_clear_young_notify(walk->vma, addr, pte))
+		return false;
+
+	if (clear_max_gen)
+		walk->mm_stats[MM_LEAF_YOUNG]++;
+	else
+		walk->mm_stats[MM_LOOK_AROUND_YOUNG]++;
+
+	if (addr < *flush_start)
+		*flush_start = addr;
+	if (addr + PAGE_SIZE > *flush_end)
+		*flush_end = addr + PAGE_SIZE;
+
+	if (gen != walk->max_gen &&
+	    walk->nr_batch < LRU_GEN_WALK_BATCH &&
+	    get_page_unless_zero(page))
+		walk->batch[walk->nr_batch++] = page;
+
+	return true;
+}
+
 static void walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
 			   struct lru_gen_mm_walk *walk)
 {
@@ -790,80 +862,28 @@ static void walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
 	pte = pte_offset_map_lock(mm, pmd, addr, &ptl);
 
 	for (;;) {
-		pte_t ptent = *pte;
-		unsigned long pfn;
-		struct page *page;
-		int gen;
+		if (lru_gen_scan_pte(walk, addr, pte, true,
+				     &flush_start, &flush_end) &&
+		    walk->nr_batch == LRU_GEN_WALK_BATCH) {
+			pte_unmap_unlock(pte, ptl);
 
-		if (pte_none(ptent) || !pte_present(ptent) ||
-		    pte_special(ptent))
-			goto next;
-#ifdef CONFIG_ARM64
-		if (!pte_valid(ptent) || unlikely(pte_cont(ptent)))
-			goto next;
-#endif
-		pfn = pte_pfn(ptent);
-		if (pfn < walk->start_pfn || pfn >= walk->end_pfn)
-			goto next;
-
-		walk->mm_stats[MM_LEAF_TOTAL]++;
-
-		if (!pte_young(ptent)) {
-			walk->mm_stats[MM_LEAF_OLD]++;
-			goto next;
-		}
-
-		if (unlikely(!pfn_valid(pfn)))
-			goto next;
-
-		page = compound_head(pfn_to_page(pfn));
-		if (unlikely(page_zone(page) != walk->zone))
-			goto next;
-		if (!walk->can_swap && !page_is_file_cache(page))
-			goto next;
-		if (!PageLRU(page) || PageUnevictable(page))
-			goto next;
-		if (mem_cgroup_page_lruvec(page, walk->zone) != walk->lruvec)
-			goto next;
-
-		gen = page_lru_gen(page);
-		if (gen < 0)
-			goto next;
-
-		if (!ptep_clear_young_notify(vma, addr, pte))
-			goto next;
-
-		walk->mm_stats[MM_LEAF_YOUNG]++;
-		if (addr < flush_start)
-			flush_start = addr;
-		flush_end = addr + PAGE_SIZE;
-
-		if (gen != walk->max_gen && get_page_unless_zero(page)) {
-			walk->batch[walk->nr_batch++] = page;
-
-			if (walk->nr_batch == LRU_GEN_WALK_BATCH) {
-				pte_unmap_unlock(pte, ptl);
-
-				if (lru_gen_need_tlb_flush() &&
-				    flush_start < flush_end) {
-					flush_tlb_range(vma, flush_start,
-							flush_end);
-					flush_start = end;
-					flush_end = start;
-				}
-				lru_gen_promote_batch(walk);
-
-				if (addr >= end - PAGE_SIZE)
-					return;
-
-				cond_resched();
-				addr += PAGE_SIZE;
-				pte = pte_offset_map_lock(mm, pmd, addr, &ptl);
-				continue;
+			if (lru_gen_need_tlb_flush() &&
+			    flush_start < flush_end) {
+				flush_tlb_range(vma, flush_start, flush_end);
+				flush_start = end;
+				flush_end = start;
 			}
+			lru_gen_promote_batch(walk);
+
+			if (addr >= end - PAGE_SIZE)
+				return;
+
+			cond_resched();
+			addr += PAGE_SIZE;
+			pte = pte_offset_map_lock(mm, pmd, addr, &ptl);
+			continue;
 		}
 
-next:
 		if (addr >= end - PAGE_SIZE)
 			break;
 		addr += PAGE_SIZE;
@@ -876,6 +896,106 @@ next:
 		flush_tlb_range(vma, flush_start, flush_end);
 
 	lru_gen_promote_batch(walk);
+}
+
+/*
+ * Look around up to LRU_GEN_LOOK_AROUND_BATCH (64) adjacent PTEs within the
+ * same PMD and VMA when eviction hits a young mapped page under rmap lock
+ * (anon_vma/i_mmap read lock + ptl, without mmap_sem).
+ *
+ * Always releases @ptl via pte_unmap_unlock(@pte, @ptl) before returning.
+ * Returns true if the target @pte was young and cleared.
+ */
+bool lru_gen_look_around(struct page *page, struct vm_area_struct *vma,
+			 unsigned long address, pte_t *pte, spinlock_t *ptl)
+{
+	struct zone *zone = page_zone(page);
+	struct lruvec *lruvec = mem_cgroup_page_lruvec(page, zone);
+	struct lru_gen_mm_walk walk;
+	unsigned long aligned, start, end;
+	unsigned long flush_start, flush_end;
+
+	BUILD_BUG_ON(LRU_GEN_LOOK_AROUND_SIZE > PMD_SIZE ||
+		     (PMD_SIZE & (LRU_GEN_LOOK_AROUND_SIZE - 1)));
+
+#ifdef CONFIG_ARM64
+	if (!pte_valid(*pte) || unlikely(pte_cont(*pte))) {
+		pte_unmap_unlock(pte, ptl);
+		return false;
+	}
+#endif
+
+	if (!ptep_clear_young_notify(vma, address, pte)) {
+		pte_unmap_unlock(pte, ptl);
+		return false;
+	}
+
+	flush_start = address;
+	flush_end = address + PAGE_SIZE;
+
+	if (!READ_ONCE(lruvec->lrugen.enabled)) {
+		pte_unmap_unlock(pte, ptl);
+		if (lru_gen_need_tlb_flush())
+			flush_tlb_range(vma, flush_start, flush_end);
+		else
+			flush_tlb_page(vma, address);
+		return true;
+	}
+
+	aligned = address & ~(LRU_GEN_LOOK_AROUND_SIZE - 1);
+	start = max(aligned, vma->vm_start);
+	end = min(aligned + LRU_GEN_LOOK_AROUND_SIZE, vma->vm_end);
+
+	memset(&walk, 0, sizeof(walk));
+	walk.lruvec = lruvec;
+	walk.zone = zone;
+	walk.vma = vma;
+	walk.start_pfn = zone->zone_start_pfn;
+	walk.end_pfn = zone_end_pfn(zone);
+	walk.max_seq = READ_ONCE(lruvec->lrugen.max_seq);
+	walk.max_gen = lru_gen_from_seq(walk.max_seq);
+	walk.can_swap = get_nr_swap_pages() > 0;
+	walk.mm_stats[MM_LOOK_AROUND] = 1;
+
+	if (likely(address >= start && address < end)) {
+		unsigned long addr = start;
+		pte_t *cur_pte = pte - ((address - start) >> PAGE_SHIFT);
+
+		for (;;) {
+			if (addr != address)
+				lru_gen_scan_pte(&walk, addr, cur_pte, false,
+						 &flush_start, &flush_end);
+
+			if (addr >= end - PAGE_SIZE)
+				break;
+			addr += PAGE_SIZE;
+			cur_pte++;
+		}
+	}
+
+	pte_unmap_unlock(pte, ptl);
+
+	if (lru_gen_need_tlb_flush())
+		flush_tlb_range(vma, flush_start, flush_end);
+	else
+		flush_tlb_page(vma, address);
+
+	lru_gen_promote_batch(&walk);
+
+	{
+		struct lru_gen_mm_list *mm_list =
+			lru_gen_get_mm_list(lruvec_memcg(lruvec));
+		struct lru_gen_mm_state *mm_state = &lruvec->mm_state;
+
+		spin_lock(&mm_list->lock);
+		mm_state->stats[MM_LOOK_AROUND] +=
+			walk.mm_stats[MM_LOOK_AROUND];
+		mm_state->stats[MM_LOOK_AROUND_YOUNG] +=
+			walk.mm_stats[MM_LOOK_AROUND_YOUNG];
+		spin_unlock(&mm_list->lock);
+	}
+
+	return true;
 }
 
 static void walk_pmd_range(pud_t *pud, unsigned long start, unsigned long end,
@@ -2270,6 +2390,7 @@ static void lru_gen_show_lruvec(struct seq_file *m,
 	long nr_pages[MAX_NR_GENS][ANON_AND_FILE];
 	unsigned long nr_mms;
 	unsigned long leaf_total, leaf_old, leaf_young;
+	unsigned long look_calls, look_young;
 	unsigned long seq;
 	bool enabled;
 	int gen;
@@ -2290,11 +2411,14 @@ static void lru_gen_show_lruvec(struct seq_file *m,
 	leaf_total = lruvec->mm_state.stats[MM_LEAF_TOTAL];
 	leaf_old = lruvec->mm_state.stats[MM_LEAF_OLD];
 	leaf_young = lruvec->mm_state.stats[MM_LEAF_YOUNG];
+	look_calls = lruvec->mm_state.stats[MM_LOOK_AROUND];
+	look_young = lruvec->mm_state.stats[MM_LOOK_AROUND_YOUNG];
 	spin_unlock(&mm_list->lock);
 
-	seq_printf(m, " node %5d zone %2d (%s) mms %lu enabled %d walk %lu/%lu/%lu\n",
+	seq_printf(m, " node %5d zone %2d (%s) mms %lu enabled %d walk %lu/%lu/%lu look %lu/%lu\n",
 		   zone_to_nid(zone), zone_id(zone), zone->name,
-		   nr_mms, enabled, leaf_young, leaf_old, leaf_total);
+		   nr_mms, enabled, leaf_young, leaf_old, leaf_total,
+		   look_young, look_calls);
 
 	for (seq = min_seq; seq <= max_seq && seq - min_seq < MAX_NR_GENS; seq++) {
 		unsigned int age_ms;

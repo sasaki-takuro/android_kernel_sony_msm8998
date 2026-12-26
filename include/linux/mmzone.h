@@ -270,6 +270,8 @@ enum {
 	MM_NONLEAF_TOTAL,	/* total non-leaf entries */
 	MM_NONLEAF_FOUND,	/* non-leaf entries found in Bloom filters */
 	MM_NONLEAF_ADDED,	/* non-leaf entries added to Bloom filters */
+	MM_LOOK_AROUND,		/* look-around invocations */
+	MM_LOOK_AROUND_YOUNG,	/* young neighbor entries cleared by look-around */
 	NR_MM_STATS
 };
 

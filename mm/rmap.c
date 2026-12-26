@@ -898,18 +898,27 @@ static int page_referenced_one(struct page *page, struct vm_area_struct *vma,
 			return SWAP_FAIL; /* To break the loop */
 		}
 
-		if (ptep_clear_flush_young_notify(vma, address, pte)) {
-			/*
-			 * Don't treat a reference through a sequentially read
-			 * mapping as such.  If the page has been used in
-			 * another mapping, we will catch it; if this other
-			 * mapping is already gone, the unmap path will have
-			 * set PG_referenced or activated the page.
-			 */
-			if (likely(!(vma->vm_flags & VM_SEQ_READ)))
+		if (lru_gen_mm_walk_enabled() &&
+		    !(vma->vm_flags & (VM_SEQ_READ | VM_SPECIAL)) &&
+		    !is_vm_hugetlb_page(vma) &&
+		    (vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC)) &&
+		    pte_young(*pte)) {
+			if (lru_gen_look_around(page, vma, address, pte, ptl))
 				referenced++;
+		} else {
+			if (ptep_clear_flush_young_notify(vma, address, pte)) {
+				/*
+				 * Don't treat a reference through a sequentially read
+				 * mapping as such.  If the page has been used in
+				 * another mapping, we will catch it; if this other
+				 * mapping is already gone, the unmap path will have
+				 * set PG_referenced or activated the page.
+				 */
+				if (likely(!(vma->vm_flags & VM_SEQ_READ)))
+					referenced++;
+			}
+			pte_unmap_unlock(pte, ptl);
 		}
-		pte_unmap_unlock(pte, ptl);
 	}
 
 	if (referenced)
