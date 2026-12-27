@@ -35,6 +35,14 @@
 #include <linux/freezer.h>
 #include <linux/ftrace.h>
 #include <linux/ratelimit.h>
+#include <linux/syscalls.h>
+#include <linux/pid.h>
+#include <linux/dax.h>
+#include <linux/hugetlb_inline.h>
+#include <linux/mmu_notifier.h>
+#include <asm/tlb.h>
+
+#include "internal.h"
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/oom.h>
@@ -777,4 +785,166 @@ void pagefault_out_of_memory(void)
 	}
 
 	mutex_unlock(&oom_lock);
+}
+
+#define MAX_OOM_REAP_RETRIES 10
+
+static bool can_madv_dontneed_vma(struct vm_area_struct *vma)
+{
+	return !(vma->vm_flags & (VM_LOCKED | VM_HUGETLB | VM_PFNMAP)) &&
+		!is_vm_hugetlb_page(vma) && !vma_is_dax(vma);
+}
+
+static void __oom_reap_task_mm(struct mm_struct *mm)
+{
+	struct vm_area_struct *vma;
+
+	/*
+	 * Tell all users of get_user/copy_from_user etc... that the content
+	 * is no longer stable. No barriers really needed because unmapping
+	 * should imply barriers already and the reader would hit a page fault
+	 * if it stumbled over a reaped memory.
+	 */
+	set_bit(MMF_UNSTABLE, &mm->flags);
+
+	for (vma = mm->mmap; vma; vma = vma->vm_next) {
+		if (!can_madv_dontneed_vma(vma))
+			continue;
+
+		if (vma->vm_start >= vma->vm_end)
+			continue;
+
+		/*
+		 * Only anonymous pages have a good chance to be dropped
+		 * without additional steps which we cannot afford as we
+		 * are OOM already.
+		 *
+		 * We do not even care about fs backed pages because all
+		 * which are reclaimable have already been reclaimed and
+		 * we do not want to block exit_mmap by keeping mm ref
+		 * count elevated without a good reason.
+		 */
+		if (vma_is_anonymous(vma) || !(vma->vm_flags & VM_SHARED)) {
+			struct mmu_gather tlb;
+
+			/*
+			 * Use VMA-scoped tlb_gather_mmu() rather than (0, -1)
+			 * so tlb.fullmm remains 0 and arm64 does not skip
+			 * TLB invalidations while sibling threads may still
+			 * be running.
+			 */
+			tlb_gather_mmu(&tlb, mm, vma->vm_start, vma->vm_end);
+			mmu_notifier_invalidate_range_start(mm, vma->vm_start,
+							    vma->vm_end);
+			unmap_page_range(&tlb, vma, vma->vm_start,
+					 vma->vm_end, NULL);
+			mmu_notifier_invalidate_range_end(mm, vma->vm_start,
+							  vma->vm_end);
+			tlb_finish_mmu(&tlb, vma->vm_start, vma->vm_end);
+		}
+	}
+}
+
+static bool process_mrelease_task_dying(struct task_struct *task)
+{
+	return ((task->flags & PF_EXITING) ||
+		fatal_signal_pending(task) ||
+		(task->signal->flags & SIGNAL_GROUP_EXIT)) &&
+		!(task->signal->flags & SIGNAL_GROUP_COREDUMP);
+}
+
+SYSCALL_DEFINE2(process_mrelease, int, pidfd, unsigned int, flags)
+{
+	struct mm_struct *mm = NULL;
+	struct task_struct *task;
+	struct task_struct *p;
+	unsigned int f_flags;
+	struct pid *pid;
+	long ret = 0;
+	int retries = 0;
+
+	if (flags)
+		return -EINVAL;
+
+	pid = pidfd_get_pid(pidfd, &f_flags);
+	if (IS_ERR(pid))
+		return PTR_ERR(pid);
+
+	task = get_pid_task(pid, PIDTYPE_PID);
+	if (!task) {
+		ret = -ESRCH;
+		goto put_pid;
+	}
+
+	/*
+	 * Make the release foreground task because it is holding
+	 * back the dying process's memory.
+	 */
+	p = find_lock_task_mm(task);
+	if (!p) {
+		if ((task->flags & PF_KTHREAD) ||
+		    (!(task->flags & PF_EXITING) &&
+		     !fatal_signal_pending(task)))
+			ret = -EINVAL;
+		goto put_task;
+	}
+
+	/*
+	 * Linux 4.4's task_will_free_mem() only checks PF_EXITING and misses
+	 * tasks that just received SIGKILL (e.g. lmkd immediately calling
+	 * process_mrelease() after pidfd_send_signal(SIGKILL)).
+	 */
+	if (!process_mrelease_task_dying(p)) {
+		task_unlock(p);
+		ret = -EINVAL;
+		goto put_task;
+	}
+
+	/*
+	 * Take an mm_users reference via mmget_not_zero() rather than mmgrab()
+	 * so __mmput() -> lru_gen_del_mm() / exit_mmap() cannot tear down VMAs
+	 * without mmap_sem (4.4 exit_mmap() does not acquire mmap_sem).
+	 */
+	if (mmget_not_zero(p->mm))
+		mm = p->mm;
+	task_unlock(p);
+
+	if (!mm)
+		goto put_task;
+
+	/*
+	 * Linux 4.4 lacks down_read_killable(). Try down_read_trylock() with
+	 * bounded killable backoff so lmkd_reaper never blocks uninterruptibly
+	 * if the dying victim holds mmap_sem for write in D-state.
+	 */
+	while (!down_read_trylock(&mm->mmap_sem)) {
+		if (test_bit(MMF_OOM_SKIP, &mm->flags)) {
+			ret = 0;
+			goto put_mm;
+		}
+		if (fatal_signal_pending(current)) {
+			ret = -EINTR;
+			goto put_mm;
+		}
+		if (++retries > MAX_OOM_REAP_RETRIES) {
+			ret = -EAGAIN;
+			goto put_mm;
+		}
+		schedule_timeout_killable(msecs_to_jiffies(20) ?: 1);
+	}
+
+	if (mm->core_state)
+		ret = -EINVAL;
+	else if (!test_and_set_bit(MMF_OOM_SKIP, &mm->flags))
+		__oom_reap_task_mm(mm);
+
+	up_read(&mm->mmap_sem);
+
+put_mm:
+	mmput_async(mm);
+put_task:
+	put_task_struct(task);
+put_pid:
+	put_pid(pid);
+	return ret;
 }

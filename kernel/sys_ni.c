@@ -249,3 +249,6 @@ cond_syscall(sys_execveat);
 
 /* membarrier */
 cond_syscall(sys_membarrier);
+
+/* process_mrelease */
+cond_syscall(sys_process_mrelease);
