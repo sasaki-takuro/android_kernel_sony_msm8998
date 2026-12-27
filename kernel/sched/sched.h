@@ -688,6 +688,30 @@ extern void rto_push_irq_work_func(struct irq_work *work);
 #endif
 #endif /* CONFIG_SMP */
 
+#ifdef CONFIG_UCLAMP_TASK
+/*
+ * Utilization clamp bucket
+ * @value: maximum clamp value currently tracked by this bucket
+ * @tasks: number of RUNNABLE tasks attached to this bucket
+ */
+struct uclamp_bucket {
+	unsigned long value : SCHED_CAPACITY_SHIFT + 1;
+	unsigned long tasks : BITS_PER_LONG - (SCHED_CAPACITY_SHIFT + 1);
+};
+
+/*
+ * Utilization clamp for a runqueue
+ * @value:  maximum clamp value of all RUNNABLE tasks on this rq
+ * @bucket: array of clamp buckets tracking RUNNABLE tasks
+ */
+struct uclamp_rq {
+	unsigned int value;
+	struct uclamp_bucket bucket[UCLAMP_BUCKETS];
+};
+
+#define UCLAMP_FLAG_IDLE 0x01
+#endif /* CONFIG_UCLAMP_TASK */
+
 /*
  * This is the main, per-CPU runqueue data structure.
  *
@@ -735,6 +759,12 @@ struct rq {
 	struct cfs_rq cfs;
 	struct rt_rq rt;
 	struct dl_rq dl;
+
+#ifdef CONFIG_UCLAMP_TASK
+	/* Utilization clamp values based on CPU's RUNNABLE tasks */
+	struct uclamp_rq	uclamp[UCLAMP_CNT] ____cacheline_aligned;
+	unsigned int		uclamp_flags;
+#endif
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	/* list of leaf cfs_rq on this cpu: */
@@ -2116,6 +2146,9 @@ struct sched_class {
 	void (*fixup_hmp_sched_stats)(struct rq *rq, struct task_struct *p,
 				      u32 new_task_load, u32 new_pred_demand);
 #endif
+#ifdef CONFIG_UCLAMP_TASK
+	unsigned int uclamp_enabled : 1;
+#endif
 };
 
 static inline void put_prev_task(struct rq *rq, struct task_struct *prev)
@@ -2956,6 +2989,11 @@ static inline unsigned int uclamp_bucket_id(unsigned int clamp_value)
 		     UCLAMP_BUCKETS - 1);
 }
 
+static inline unsigned int uclamp_bucket_base_value(unsigned int bucket_id)
+{
+	return bucket_id * UCLAMP_BUCKET_DELTA;
+}
+
 static inline void uclamp_se_set(struct uclamp_se *uc_se,
 				 unsigned int value, bool user_defined)
 {
@@ -2979,5 +3017,69 @@ static inline unsigned int uclamp_eff_value(struct task_struct *p,
 		min_val = max_val;
 
 	return clamp(val, min_val, max_val);
+}
+
+static inline unsigned int uclamp_rq_get(struct rq *rq,
+					 enum uclamp_id clamp_id)
+{
+	return READ_ONCE(rq->uclamp[clamp_id].value);
+}
+
+static inline void uclamp_rq_set(struct rq *rq, enum uclamp_id clamp_id,
+				 unsigned int value)
+{
+	WRITE_ONCE(rq->uclamp[clamp_id].value, value);
+}
+
+static inline bool uclamp_rq_is_idle(struct rq *rq)
+{
+	return !!(READ_ONCE(rq->uclamp_flags) & UCLAMP_FLAG_IDLE);
+}
+
+/*
+ * Clamp a CPU's utilization signal against the runqueue's active
+ * [uclamp_min, uclamp_max] constraints.
+ *
+ * When a task @p is provided (e.g. wakeup energy estimation), combine its
+ * effective clamp values with the target rq's active clamps.
+ * For unclamped tasks [0, 1024] with default sysctl [0, 1024], this is a no-op.
+ */
+static inline unsigned long uclamp_rq_util_with(struct rq *rq,
+						unsigned long util,
+						struct task_struct *p)
+{
+	unsigned long min_util = uclamp_rq_get(rq, UCLAMP_MIN);
+	unsigned long max_util = uclamp_rq_get(rq, UCLAMP_MAX);
+
+	if (p) {
+		min_util = max_t(unsigned long, min_util,
+				 uclamp_eff_value(p, UCLAMP_MIN));
+		max_util = max_t(unsigned long, max_util,
+				 uclamp_eff_value(p, UCLAMP_MAX));
+	}
+
+	/*
+	 * Ensure min_util never exceeds max_util (e.g. if a lockless
+	 * snapshot observes an intermediate update).
+	 */
+	if (unlikely(min_util >= max_util))
+		return max_util;
+
+	return clamp(util, min_util, max_util);
+}
+#else /* !CONFIG_UCLAMP_TASK */
+static inline unsigned int uclamp_eff_value(struct task_struct *p,
+					    enum uclamp_id clamp_id)
+{
+	if (clamp_id == UCLAMP_MIN)
+		return 0;
+	return SCHED_CAPACITY_SCALE;
+}
+
+static inline unsigned long uclamp_rq_util_with(struct rq *rq,
+						unsigned long util,
+						struct task_struct *p)
+{
+	return util;
 }
 #endif /* CONFIG_UCLAMP_TASK */

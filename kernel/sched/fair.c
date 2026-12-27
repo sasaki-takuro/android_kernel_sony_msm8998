@@ -5816,8 +5816,10 @@ static inline void hrtick_update(struct rq *rq)
 #ifdef CONFIG_SMP
 static bool __cpu_overutilized(int cpu, int delta);
 static bool cpu_overutilized(int cpu);
+unsigned long boosted_cpu_util_raw(int cpu);
 unsigned long boosted_cpu_util(int cpu);
 #else
+#define boosted_cpu_util_raw(cpu) cpu_util_freq(cpu)
 #define boosted_cpu_util(cpu) cpu_util_freq(cpu)
 #endif
 
@@ -6527,8 +6529,12 @@ static unsigned long group_max_util(struct energy_env *eenv, int cpu_idx)
 		 * then we should add the (estimated) utilization of the task
 		 * assuming we will wake it up on that CPU.
 		 */
-		if (unlikely(cpu == eenv->cpu[cpu_idx].cpu_id))
+		if (unlikely(cpu == eenv->cpu[cpu_idx].cpu_id)) {
 			util += eenv->util_delta;
+			util = uclamp_rq_util_with(cpu_rq(cpu), util, eenv->p);
+		} else {
+			util = uclamp_rq_util_with(cpu_rq(cpu), util, NULL);
+		}
 
 		max_util = max(max_util, util);
 
@@ -7127,7 +7133,7 @@ schedtune_task_margin(struct task_struct *p)
 #endif /* CONFIG_SCHED_TUNE */
 
 unsigned long
-boosted_cpu_util(int cpu)
+boosted_cpu_util_raw(int cpu)
 {
 	unsigned long util = cpu_util_freq(cpu);
 	long margin = schedtune_cpu_margin(util, cpu);
@@ -7135,6 +7141,22 @@ boosted_cpu_util(int cpu)
 	trace_sched_boost_cpu(cpu, util, margin);
 
 	return util + margin;
+}
+
+unsigned long
+boosted_cpu_util(int cpu)
+{
+	unsigned long util = boosted_cpu_util_raw(cpu);
+
+	return uclamp_rq_util_with(cpu_rq(cpu), util, NULL);
+}
+
+static inline unsigned long
+uclamp_task_util(struct task_struct *p)
+{
+	return clamp_t(unsigned long, task_util(p),
+		       uclamp_eff_value(p, UCLAMP_MIN),
+		       uclamp_eff_value(p, UCLAMP_MAX));
 }
 
 static inline unsigned long
@@ -7145,7 +7167,10 @@ boosted_task_util(struct task_struct *p)
 
 	trace_sched_boost_task(p, util, margin);
 
-	return util + margin;
+	util += margin;
+	return clamp_t(unsigned long, util,
+		       uclamp_eff_value(p, UCLAMP_MIN),
+		       uclamp_eff_value(p, UCLAMP_MAX));
 }
 
 static unsigned long capacity_spare_wake(int cpu, struct task_struct *p)
@@ -7509,6 +7534,7 @@ static inline int find_best_target(struct task_struct *p, int *backup_cpu,
 {
 	unsigned long best_idle_min_cap_orig = ULONG_MAX;
 	unsigned long min_util = boosted_task_util(p);
+	unsigned long task_uclamp_max = uclamp_eff_value(p, UCLAMP_MAX);
 	unsigned long target_capacity = ULONG_MAX;
 	unsigned long min_wake_util = ULONG_MAX;
 	unsigned long target_max_spare_cap = 0;
@@ -7563,7 +7589,9 @@ static inline int find_best_target(struct task_struct *p, int *backup_cpu,
 			 * accounting. However, the blocked utilization may be zero.
 			 */
 			wake_util = cpu_util_wake(i, p);
-			new_util = wake_util + task_util(p);
+			new_util = wake_util +
+				   min_t(unsigned long, task_util(p),
+					 task_uclamp_max);
 
 			/*
 			 * Ensure minimum capacity to grant the required boost.
@@ -7825,7 +7853,7 @@ static int wake_cap(struct task_struct *p, int cpu, int prev_cpu)
 	/* Bring task utilization in sync with prev_cpu */
 	sync_entity_load_avg(&p->se);
 
-	return min_cap * 1024 < task_util(p) * capacity_margin;
+	return min_cap * 1024 < uclamp_task_util(p) * capacity_margin;
 }
 
 static int select_energy_cpu_brute(struct task_struct *p, int prev_cpu, int sync)
@@ -7855,6 +7883,15 @@ static int select_energy_cpu_brute(struct task_struct *p, int prev_cpu, int sync
 #else
 	boosted = get_sysctl_sched_cfs_boost() > 0;
 	prefer_idle = 0;
+#endif
+
+#ifdef CONFIG_UCLAMP_TASK
+	if (!boosted && uclamp_eff_value(p, UCLAMP_MIN) > 0) {
+		int min_cpu = cpu_rq(prev_cpu)->rd->min_cap_orig_cpu;
+
+		if (min_cpu >= 0 && !task_fits_max(p, min_cpu))
+			boosted = true;
+	}
 #endif
 
 	rcu_read_lock();
@@ -12278,6 +12315,9 @@ const struct sched_class fair_sched_class = {
 	.inc_hmp_sched_stats	= inc_hmp_sched_stats_fair,
 	.dec_hmp_sched_stats	= dec_hmp_sched_stats_fair,
 	.fixup_hmp_sched_stats	= fixup_hmp_sched_stats_fair,
+#endif
+#ifdef CONFIG_UCLAMP_TASK
+	.uclamp_enabled		= 1,
 #endif
 };
 

@@ -19,6 +19,7 @@
 #include "sched.h"
 #include "tune.h"
 
+unsigned long boosted_cpu_util_raw(int cpu);
 unsigned long boosted_cpu_util(int cpu);
 
 /* Stub out fast switch routines present on mainline to reduce the backport
@@ -64,6 +65,7 @@ struct sugov_policy {
 struct sugov_cpu {
 	struct update_util_data update_util;
 	struct sugov_policy *sg_policy;
+	unsigned int cpu;
 
 	bool iowait_boost_pending;
 	unsigned int iowait_boost;
@@ -177,7 +179,11 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 	unsigned int freq = arch_scale_freq_invariant() ?
 				policy->cpuinfo.max_freq : policy->cur;
 
-	freq = (freq + (freq >> 2)) * util / max;
+	/*
+	 * The 1.25x DVFS headroom has already been applied before uclamp
+	 * capping in sugov_get_util() so uclamp_max is never exceeded here.
+	 */
+	freq = div64_u64((u64)freq * util, max);
 
 	if (freq == sg_policy->cached_raw_freq && !sg_policy->need_freq_update)
 		return sg_policy->next_freq;
@@ -196,11 +202,12 @@ static inline bool use_pelt(void)
 #endif
 }
 
-static void sugov_get_util(unsigned long *util, unsigned long *max, u64 time)
+static void sugov_get_util(struct sugov_cpu *sg_cpu, unsigned long *util,
+			   unsigned long *max, u64 time)
 {
-	int cpu = smp_processor_id();
+	int cpu = sg_cpu->cpu;
 	struct rq *rq = cpu_rq(cpu);
-	unsigned long max_cap, rt;
+	unsigned long max_cap, rt, u;
 	s64 delta;
 
 	max_cap = arch_scale_cpu_capacity(NULL, cpu);
@@ -212,11 +219,20 @@ static void sugov_get_util(unsigned long *util, unsigned long *max, u64 time)
 	rt = div64_u64(rq->rt_avg, sched_avg_period() + delta);
 	rt = (rt * max_cap) >> SCHED_CAPACITY_SHIFT;
 
-	*util = boosted_cpu_util(cpu);
+	u = boosted_cpu_util_raw(cpu);
 	if (likely(use_pelt()))
-		*util = *util + rt;
+		u += rt;
 
-	*util = min(*util, max_cap);
+	/*
+	 * Apply 1.25x DVFS headroom before uclamp [min, max] clamping so
+	 * uclamp_max is strictly respected and uclamp_min is not inflated.
+	 * For unclamped tasks [0, 1024] this yields the same frequency as
+	 * applying 1.25x inside get_next_freq().
+	 */
+	u += u >> 2;
+	u = uclamp_rq_util_with(rq, u, NULL);
+
+	*util = min(u, max_cap);
 	*max = max_cap;
 }
 
@@ -283,8 +299,14 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, unsigned long *util,
 #ifdef CONFIG_NO_HZ_COMMON
 static bool sugov_cpu_is_busy(struct sugov_cpu *sg_cpu)
 {
-	unsigned long idle_calls = tick_nohz_get_idle_calls();
-	bool ret = idle_calls == sg_cpu->saved_idle_calls;
+	unsigned long idle_calls;
+	bool ret;
+
+	if (sg_cpu->cpu != smp_processor_id())
+		return false;
+
+	idle_calls = tick_nohz_get_idle_calls();
+	ret = idle_calls == sg_cpu->saved_idle_calls;
 
 	sg_cpu->saved_idle_calls = idle_calls;
 	return ret;
@@ -321,7 +343,7 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 	if (flags & SCHED_CPUFREQ_DL) {
 		next_f = policy->cpuinfo.max_freq;
 	} else {
-		sugov_get_util(&util, &max, time);
+		sugov_get_util(sg_cpu, &util, &max, time);
 		sugov_iowait_boost(sg_cpu, &util, &max);
 		next_f = get_next_freq(sg_policy, util, max);
 		/*
@@ -388,7 +410,7 @@ static void sugov_update_shared(struct update_util_data *hook, u64 time,
 	unsigned long util, max;
 	unsigned int next_f;
 
-	sugov_get_util(&util, &max, time);
+	sugov_get_util(sg_cpu, &util, &max, time);
 
 	raw_spin_lock(&sg_policy->update_lock);
 
@@ -844,6 +866,7 @@ static int sugov_start(struct cpufreq_policy *policy)
 		struct sugov_cpu *sg_cpu = &per_cpu(sugov_cpu, cpu);
 
 		memset(sg_cpu, 0, sizeof(*sg_cpu));
+		sg_cpu->cpu = cpu;
 		sg_cpu->sg_policy = sg_policy;
 		sg_cpu->flags = SCHED_CPUFREQ_DL;
 		sg_cpu->iowait_boost_max = policy->cpuinfo.max_freq;

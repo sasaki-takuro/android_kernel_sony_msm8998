@@ -2010,6 +2010,8 @@ static int find_best_rt_target(struct task_struct* task, int cpu,
 	int backup_capacity = 0;
 	int best_idle_cpu = -1;
 	unsigned long target_util = 0;
+	unsigned long uclamp_min = uclamp_eff_value(task, UCLAMP_MIN);
+	unsigned long uclamp_max = uclamp_eff_value(task, UCLAMP_MAX);
 	unsigned long new_util;
 	/* We want to elect the best one based on task class,
 	 * idleness, and utilization.
@@ -2023,7 +2025,9 @@ static int find_best_rt_target(struct task_struct* task, int cpu,
 		if (!cpu_online(i) || !cpumask_test_cpu(i, tsk_cpus_allowed(task)))
 			continue;
 
-		new_util = cpu_util(i) + task_util(task);
+		new_util = cpu_util(i) +
+			   min_t(unsigned long, task_util(task), uclamp_max);
+		new_util = max(new_util, uclamp_min);
 
 		if (new_util > capacity_orig_of(i))
 			continue;
@@ -2132,7 +2136,8 @@ static int find_lowest_rq(struct task_struct *task, int sync)
 	 * lowest priority tasks in the system.
 	 */
 
-	boosted = schedtune_task_boost(task) > 0;
+	boosted = schedtune_task_boost(task) > 0 ||
+		  uclamp_eff_value(task, UCLAMP_MIN) > 0;
 	prefer_idle = schedtune_prefer_idle(task) > 0;
 	if(boosted || prefer_idle) {
 		return find_best_rt_target(task, cpu, lowest_mask, boosted, prefer_idle);
@@ -2160,7 +2165,8 @@ static int find_lowest_rq(struct task_struct *task, int sync)
 					 * tasks are not pre-empted even if low
 					 * priority*/
 					if (!curr || (schedtune_task_boost(curr) == 0
-					    && schedtune_prefer_idle(curr) == 0)) {
+					    && schedtune_prefer_idle(curr) == 0
+					    && uclamp_eff_value(curr, UCLAMP_MIN) == 0)) {
 						rcu_read_unlock();
 						return this_cpu;
 					}
@@ -2174,7 +2180,8 @@ static int find_lowest_rq(struct task_struct *task, int sync)
 					 * tasks are not pre-empted even if low
 					 * priority*/
 					if(!curr || (schedtune_task_boost(curr) == 0
-						     && schedtune_prefer_idle(curr) == 0)) {
+						     && schedtune_prefer_idle(curr) == 0
+						     && uclamp_eff_value(curr, UCLAMP_MIN) == 0)) {
 						rcu_read_unlock();
 						return best_cpu;
 					}
@@ -2895,6 +2902,9 @@ const struct sched_class rt_sched_class = {
 	.inc_hmp_sched_stats	= inc_hmp_sched_stats_rt,
 	.dec_hmp_sched_stats	= dec_hmp_sched_stats_rt,
 	.fixup_hmp_sched_stats	= fixup_hmp_sched_stats_rt,
+#endif
+#ifdef CONFIG_UCLAMP_TASK
+	.uclamp_enabled		= 1,
 #endif
 };
 

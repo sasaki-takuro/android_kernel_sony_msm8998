@@ -318,6 +318,25 @@ do {									\
 #ifdef CONFIG_SMP
 	P(cpu_capacity);
 #endif
+#ifdef CONFIG_UCLAMP_TASK
+	{
+		unsigned int min_active = 0, max_active = 0;
+		unsigned int b;
+
+		for (b = 0; b < UCLAMP_BUCKETS; b++) {
+			if (rq->uclamp[UCLAMP_MIN].bucket[b].tasks)
+				min_active++;
+			if (rq->uclamp[UCLAMP_MAX].bucket[b].tasks)
+				max_active++;
+		}
+		SEQ_printf(m, "  .%-30s: %u (active_buckets=%u)\n",
+			   "uclamp_min", uclamp_rq_get(rq, UCLAMP_MIN),
+			   min_active);
+		SEQ_printf(m, "  .%-30s: %u (active_buckets=%u, idle=%u)\n",
+			   "uclamp_max", uclamp_rq_get(rq, UCLAMP_MAX),
+			   max_active, uclamp_rq_is_idle(rq));
+	}
+#endif
 #ifdef CONFIG_SCHED_HMP
 	P(static_cpu_pwr_cost);
 	P(cluster->static_cluster_pwr_cost);
@@ -412,6 +431,10 @@ static void sched_debug_header(struct seq_file *m)
 	PN(sysctl_sched_wakeup_granularity);
 	P(sysctl_sched_child_runs_first);
 	P(sysctl_sched_features);
+#ifdef CONFIG_UCLAMP_TASK
+	P(sysctl_sched_uclamp_util_min);
+	P(sysctl_sched_uclamp_util_max);
+#endif
 #ifdef CONFIG_SCHED_HMP
 	P(sched_upmigrate);
 	P(sched_downmigrate);
