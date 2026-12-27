@@ -497,6 +497,7 @@ static void bbr_init(struct sock *sk)
 	bbr->idle_restart = 0;
 
 	bbr_init_pacing_rate_from_rtt(sk);
+	cmpxchg(&sk->sk_pacing_status, SK_PACING_NONE, SK_PACING_NEEDED);
 }
 
 static u32 bbr_undo_cwnd(struct sock *sk)
