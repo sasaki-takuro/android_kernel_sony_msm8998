@@ -1,5 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
- * mm/lru_gen.c - Multi-Gen LRU (zone-based minimal backport for Linux 4.4)
+ * mm/lru_gen.c - Multi-Gen LRU (zone-based implementation for Linux 4.4)
+ *
+ * Based on the Multi-Gen LRU design in upstream Linux (Yu Zhao, Google LLC).
  *
  * Phase 2/3A (enabled=0x1 core aging/eviction, enabled=0x3 with PT walk):
  * - Static keys (default OFF) and minimum TTL protection window
