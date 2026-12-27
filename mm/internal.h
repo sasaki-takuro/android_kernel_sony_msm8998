@@ -181,6 +181,15 @@ struct scan_control {
 	/* One of the zones is ready for compaction */
 	unsigned int compaction_ready:1;
 
+	/* MGLRU: bypass min_ttl_ms protection (debugfs manual eviction) */
+	unsigned int ignore_min_ttl:1;
+
+	/* MGLRU: current zone skipped reclaim solely due to min_ttl_ms */
+	unsigned int zone_min_ttl_protected:1;
+
+	/* MGLRU: at least one zone was protected by min_ttl_ms in this pass */
+	unsigned int min_ttl_protected:1;
+
 	/* Incremented by the number of inactive pages that were scanned */
 	unsigned long nr_scanned;
 
@@ -230,6 +239,7 @@ extern void lru_gen_shrink_lruvec(struct lruvec *lruvec, int swappiness,
 extern bool lru_gen_look_around(struct page *page, struct vm_area_struct *vma,
 				unsigned long address, pte_t *pte,
 				spinlock_t *ptl);
+extern unsigned long lru_gen_min_ttl_backoff(void);
 #else
 static inline bool lru_gen_shrink_zone(struct zone *zone,
 				       struct scan_control *sc,
@@ -251,6 +261,11 @@ static inline bool lru_gen_look_around(struct page *page,
 {
 	pte_unmap_unlock(pte, ptl);
 	return false;
+}
+
+static inline unsigned long lru_gen_min_ttl_backoff(void)
+{
+	return 0;
 }
 #endif
 

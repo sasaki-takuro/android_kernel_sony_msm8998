@@ -1499,17 +1499,95 @@ static int get_type_to_scan(struct lruvec *lruvec, int swappiness,
 	return 1;
 }
 
+unsigned long lru_gen_min_ttl_backoff(void)
+{
+	unsigned long min_ttl = READ_ONCE(lru_gen_min_ttl);
+
+	if (!min_ttl)
+		return 0;
+
+	return clamp_t(unsigned long, min_ttl, 1UL, max(1, HZ / 20));
+}
+
+static bool lru_gen_min_ttl_bypass(struct scan_control *sc)
+{
+	return !READ_ONCE(lru_gen_min_ttl) ||
+	       sc->hibernation_mode ||
+	       sc->ignore_min_ttl;
+}
+
+static bool lru_gen_type_min_ttl_protected_locked(struct lru_gen_struct *lrugen,
+						  int type,
+						  unsigned long min_ttl)
+{
+	unsigned long seq;
+
+	for (seq = lrugen->min_seq[type];
+	     seq <= lrugen->max_seq && seq - lrugen->min_seq[type] < MAX_NR_GENS;
+	     seq++) {
+		int gen = lru_gen_from_seq(seq);
+
+		if (list_empty(&lrugen->lists[gen][type]))
+			continue;
+
+		return time_is_after_jiffies(lrugen->timestamps[gen] + min_ttl);
+	}
+
+	return false;
+}
+
 static bool lru_gen_min_ttl_protected(struct lru_gen_struct *lrugen,
 				      int type, struct scan_control *sc)
 {
 	unsigned long min_ttl = READ_ONCE(lru_gen_min_ttl);
 	unsigned long birth;
 
-	if (!min_ttl || sc->may_thrash)
+	if (!min_ttl || sc->hibernation_mode || sc->ignore_min_ttl)
 		return false;
 
 	birth = READ_ONCE(lrugen->timestamps[lru_gen_from_seq(lrugen->min_seq[type])]);
 	return time_is_after_jiffies(birth + min_ttl);
+}
+
+/*
+ * Check whether every eligible type (file, and anon when @can_swap) in @lruvec
+ * is currently protected by lru_gen_min_ttl. Used before age_lruvec() so
+ * protected lruvecs do not wastefully age or walk page tables.
+ */
+static bool lru_gen_lruvec_min_ttl_protected(struct lruvec *lruvec,
+					     bool can_swap,
+					     struct scan_control *sc)
+{
+	struct lru_gen_struct *lrugen = &lruvec->lrugen;
+	unsigned long min_ttl = READ_ONCE(lru_gen_min_ttl);
+	bool has_eligible = false;
+	bool protected = true;
+
+	if (lru_gen_min_ttl_bypass(sc))
+		return false;
+
+	lruvec_lock_irq(lruvec);
+	if (!lrugen->enabled) {
+		lruvec_unlock_irq(lruvec);
+		return false;
+	}
+
+	try_to_inc_min_seq_empty_locked(lruvec);
+
+	if (lru_gen_type_pages(lrugen, 1) > 0) {
+		has_eligible = true;
+		if (!lru_gen_type_min_ttl_protected_locked(lrugen, 1, min_ttl))
+			protected = false;
+	}
+
+	if (protected && can_swap && lru_gen_type_pages(lrugen, 0) > 0) {
+		has_eligible = true;
+		if (!lru_gen_type_min_ttl_protected_locked(lrugen, 0, min_ttl))
+			protected = false;
+	}
+	lruvec_unlock_irq(lruvec);
+
+	return has_eligible && protected;
 }
 
 /*
@@ -1731,9 +1809,11 @@ static unsigned long evict_pages(struct lruvec *lruvec,
 	return nr_reclaimed;
 }
 
-void lru_gen_shrink_lruvec(struct lruvec *lruvec, int swappiness,
-			   struct scan_control *sc,
-			   unsigned long *lru_pages)
+static void __lru_gen_shrink_lruvec(struct lruvec *lruvec, int swappiness,
+				    struct scan_control *sc,
+				    unsigned long *lru_pages,
+				    bool *min_ttl_protected,
+				    bool *had_unprotected)
 {
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	struct zone *zone = lruvec_zone(lruvec);
@@ -1741,6 +1821,7 @@ void lru_gen_shrink_lruvec(struct lruvec *lruvec, int swappiness,
 	unsigned long anon_pages, file_pages, total_pages;
 	unsigned long nr_to_scan, scanned = 0;
 	bool can_swap;
+	bool did_scan = false;
 	int stall_count = 0;
 
 	if (!READ_ONCE(lrugen->enabled)) {
@@ -1774,6 +1855,15 @@ void lru_gen_shrink_lruvec(struct lruvec *lruvec, int swappiness,
 		can_swap = swappiness > 0;
 	}
 
+	if (!file_pages && (!can_swap || !anon_pages))
+		return;
+
+	if (lru_gen_lruvec_min_ttl_protected(lruvec, can_swap, sc)) {
+		if (min_ttl_protected)
+			*min_ttl_protected = true;
+		return;
+	}
+
 	age_lruvec(lruvec, can_swap);
 
 	nr_to_scan = max(total_pages >> sc->priority,
@@ -1792,8 +1882,19 @@ void lru_gen_shrink_lruvec(struct lruvec *lruvec, int swappiness,
 		}
 		try_to_inc_min_seq_empty_locked(lruvec);
 		type = get_type_to_scan(lruvec, swappiness, sc, can_swap);
-		if (type >= 0 && lru_gen_min_ttl_protected(lrugen, type, sc))
-			type = -1;
+		if (type >= 0 && lru_gen_min_ttl_protected(lrugen, type, sc)) {
+			int other = 1 - type;
+
+			if ((other == 1 || can_swap) &&
+			    lrugen->nr_pages[lru_gen_from_seq(lrugen->min_seq[other])][other] > 0 &&
+			    !lru_gen_min_ttl_protected(lrugen, other, sc)) {
+				type = other;
+			} else {
+				if (min_ttl_protected)
+					*min_ttl_protected = true;
+				type = -1;
+			}
+		}
 		lruvec_unlock_irq(lruvec);
 
 		if (type < 0)
@@ -1802,6 +1903,8 @@ void lru_gen_shrink_lruvec(struct lruvec *lruvec, int swappiness,
 		reclaimed = evict_pages(lruvec, sc, type, &batch_scanned);
 		sc->nr_reclaimed += reclaimed;
 		scanned += max(batch_scanned, reclaimed);
+		if (reclaimed || batch_scanned)
+			did_scan = true;
 
 		if (!reclaimed && !batch_scanned) {
 			if (++stall_count >= MAX_NR_GENS)
@@ -1815,7 +1918,17 @@ void lru_gen_shrink_lruvec(struct lruvec *lruvec, int swappiness,
 	}
 	blk_finish_plug(&plug);
 
+	if (did_scan && had_unprotected)
+		*had_unprotected = true;
+
 	throttle_vm_writeout(sc->gfp_mask);
+}
+
+void lru_gen_shrink_lruvec(struct lruvec *lruvec, int swappiness,
+			   struct scan_control *sc,
+			   unsigned long *lru_pages)
+{
+	__lru_gen_shrink_lruvec(lruvec, swappiness, sc, lru_pages, NULL, NULL);
 }
 
 #ifdef CONFIG_MEMCG
@@ -1871,7 +1984,9 @@ static struct mem_cgroup *lru_gen_next_memcg(struct zone *zone,
 
 static void shrink_zone_mglru_pass(struct zone *zone, struct scan_control *sc,
 				   bool is_classzone,
-				   unsigned long *zone_lru_pages)
+				   unsigned long *zone_lru_pages,
+				   bool *any_protected,
+				   bool *any_unprotected)
 {
 #ifdef CONFIG_MEMCG
 	if (!mem_cgroup_disabled()) {
@@ -1898,8 +2013,10 @@ static void shrink_zone_mglru_pass(struct zone *zone, struct scan_control *sc,
 				swappiness = mem_cgroup_swappiness(memcg);
 				scanned = sc->nr_scanned;
 
-				lru_gen_shrink_lruvec(lruvec, swappiness, sc,
-						      &lru_pages);
+				__lru_gen_shrink_lruvec(lruvec, swappiness, sc,
+							&lru_pages,
+							any_protected,
+							any_unprotected);
 				*zone_lru_pages += lru_pages;
 
 				if (is_classzone)
@@ -1943,8 +2060,10 @@ static void shrink_zone_mglru_pass(struct zone *zone, struct scan_control *sc,
 				swappiness = mem_cgroup_swappiness(memcg);
 				scanned = sc->nr_scanned;
 
-				lru_gen_shrink_lruvec(lruvec, swappiness, sc,
-						      &lru_pages);
+				__lru_gen_shrink_lruvec(lruvec, swappiness, sc,
+							&lru_pages,
+							any_protected,
+							any_unprotected);
 				*zone_lru_pages += lru_pages;
 
 				if (memcg && is_classzone)
@@ -1964,7 +2083,8 @@ static void shrink_zone_mglru_pass(struct zone *zone, struct scan_control *sc,
 	}
 #endif
 
-	lru_gen_shrink_lruvec(&zone->lruvec, vm_swappiness, sc, zone_lru_pages);
+	__lru_gen_shrink_lruvec(&zone->lruvec, vm_swappiness, sc,
+				zone_lru_pages, any_protected, any_unprotected);
 }
 
 bool lru_gen_shrink_zone(struct zone *zone, struct scan_control *sc,
@@ -1972,6 +2092,8 @@ bool lru_gen_shrink_zone(struct zone *zone, struct scan_control *sc,
 {
 	struct reclaim_state *reclaim_state = current->reclaim_state;
 	unsigned long nr_reclaimed, nr_scanned;
+	bool any_protected = false;
+	bool any_unprotected = false;
 	bool reclaimable = false;
 
 	do {
@@ -1980,7 +2102,8 @@ bool lru_gen_shrink_zone(struct zone *zone, struct scan_control *sc,
 		nr_reclaimed = sc->nr_reclaimed;
 		nr_scanned = sc->nr_scanned;
 
-		shrink_zone_mglru_pass(zone, sc, is_classzone, &zone_lru_pages);
+		shrink_zone_mglru_pass(zone, sc, is_classzone, &zone_lru_pages,
+				       &any_protected, &any_unprotected);
 
 		if (lru_gen_global_reclaim(sc) && is_classzone)
 			vmscan_shrink_slab(sc->gfp_mask, zone_to_nid(zone),
@@ -2003,6 +2126,11 @@ bool lru_gen_shrink_zone(struct zone *zone, struct scan_control *sc,
 						sc->nr_reclaimed - nr_reclaimed,
 						sc->nr_scanned - nr_scanned,
 						sc));
+
+	if (any_protected && !any_unprotected && !reclaimable) {
+		sc->zone_min_ttl_protected = 1;
+		sc->min_ttl_protected = 1;
+	}
 
 	return reclaimable;
 }
@@ -2535,6 +2663,7 @@ static int lru_gen_run_eviction_cmd(struct lruvec *lruvec,
 		.may_unmap = 1,
 		.may_swap = swappiness > 0,
 		.may_thrash = 1,
+		.ignore_min_ttl = 1,
 	};
 	bool can_swap = sc.may_swap && get_nr_swap_pages() > 0;
 	int iter;

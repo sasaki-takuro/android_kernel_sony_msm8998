@@ -2765,11 +2765,13 @@ static bool shrink_zones(struct zonelist *zonelist, struct scan_control *sc)
 			/* need some check for avoid more shrink_zone() */
 		}
 
+		sc->zone_min_ttl_protected = 0;
 		if (shrink_zone(zone, sc, zone_idx(zone) == classzone_idx))
 			reclaimable = true;
 
 		if (global_reclaim(sc) &&
-		    !reclaimable && zone_reclaimable(zone))
+		    !reclaimable && !sc->zone_min_ttl_protected &&
+		    zone_reclaimable(zone))
 			reclaimable = true;
 	}
 
@@ -2818,6 +2820,7 @@ retry:
 		vmpressure_prio(sc->gfp_mask, sc->target_mem_cgroup,
 				sc->priority);
 		sc->nr_scanned = 0;
+		sc->min_ttl_protected = 0;
 		zones_reclaimable = shrink_zones(zonelist, sc);
 
 		total_scanned += sc->nr_scanned;
@@ -2825,6 +2828,10 @@ retry:
 			break;
 
 		if (sc->compaction_ready)
+			break;
+
+		if (sc->min_ttl_protected && !sc->nr_reclaimed &&
+		    !sc->nr_scanned && !zones_reclaimable)
 			break;
 
 		/*
@@ -3333,7 +3340,8 @@ static bool kswapd_shrink_zone(struct zone *zone,
  * interoperates with the page allocator fallback scheme to ensure that aging
  * of pages is balanced across the zones.
  */
-static int balance_pgdat(pg_data_t *pgdat, int order, int classzone_idx)
+static int balance_pgdat(pg_data_t *pgdat, int order, int classzone_idx,
+			 bool *min_ttl_protected)
 {
 	int i;
 	int end_zone = 0;	/* Inclusive.  0 = ZONE_DMA */
@@ -3347,13 +3355,17 @@ static int balance_pgdat(pg_data_t *pgdat, int order, int classzone_idx)
 		.may_unmap = 1,
 		.may_swap = 1,
 	};
+	*min_ttl_protected = false;
 	count_vm_event(PAGEOUTRUN);
 
 	do {
 		bool raise_priority = true;
+		bool any_zone_protected = false;
+		bool all_zones_protected = true;
 		unsigned long lru_pages = 0;
 
 		sc.nr_reclaimed = 0;
+		sc.min_ttl_protected = 0;
 
 		/*
 		 * Scan in the highmem->dma direction for the highest
@@ -3438,6 +3450,7 @@ static int balance_pgdat(pg_data_t *pgdat, int order, int classzone_idx)
 				continue;
 
 			sc.nr_scanned = 0;
+			sc.zone_min_ttl_protected = 0;
 
 			nr_soft_scanned = 0;
 			/*
@@ -3456,6 +3469,12 @@ static int balance_pgdat(pg_data_t *pgdat, int order, int classzone_idx)
 			 */
 			if (kswapd_shrink_zone(zone, end_zone, &sc, lru_pages))
 				raise_priority = false;
+
+			if (sc.zone_min_ttl_protected)
+				any_zone_protected = true;
+			else if (!zone_balanced(zone, sc.order, false, 0,
+						end_zone))
+				all_zones_protected = false;
 		}
 
 		/*
@@ -3470,6 +3489,16 @@ static int balance_pgdat(pg_data_t *pgdat, int order, int classzone_idx)
 		/* Check if kswapd should be suspending */
 		if (try_to_freeze() || kthread_should_stop())
 			break;
+
+		/*
+		 * Avoid priority 12->1 spinning when every unbalanced zone is
+		 * protected by MGLRU min_ttl_ms and no progress was made.
+		 */
+		if (any_zone_protected && all_zones_protected &&
+		    !sc.nr_reclaimed) {
+			*min_ttl_protected = true;
+			break;
+		}
 
 		/*
 		 * Raise priority if scanning rate is too low or there was no
@@ -3489,7 +3518,8 @@ out:
 }
 
 static void kswapd_try_to_sleep(pg_data_t *pgdat, int order,
-				int classzone_idx, int balanced_classzone_idx)
+				int classzone_idx, int balanced_classzone_idx,
+				bool min_ttl_protected)
 {
 	long remaining = 0;
 	DEFINE_WAIT(wait);
@@ -3544,10 +3574,19 @@ static void kswapd_try_to_sleep(pg_data_t *pgdat, int order,
 
 		set_pgdat_percpu_threshold(pgdat, calculate_pressure_threshold);
 	} else {
-		if (remaining)
+		if (remaining) {
 			count_vm_event(KSWAPD_LOW_WMARK_HIT_QUICKLY);
-		else
+		} else if (min_ttl_protected) {
+			unsigned long backoff = lru_gen_min_ttl_backoff();
+
+			finish_wait(&pgdat->kswapd_wait, &wait);
+			if (backoff && !kthread_should_stop() &&
+			    !freezing(current))
+				schedule_timeout_interruptible(backoff);
+			return;
+		} else {
 			count_vm_event(KSWAPD_HIGH_WMARK_HIT_QUICKLY);
+		}
 	}
 	finish_wait(&pgdat->kswapd_wait, &wait);
 }
@@ -3570,6 +3609,7 @@ static int kswapd(void *p)
 	unsigned long order, new_order;
 	int classzone_idx, new_classzone_idx;
 	int balanced_classzone_idx;
+	bool min_ttl_protected = false;
 	pg_data_t *pgdat = (pg_data_t*)p;
 	struct task_struct *tsk = current;
 
@@ -3623,7 +3663,8 @@ static int kswapd(void *p)
 			classzone_idx = new_classzone_idx;
 		} else {
 			kswapd_try_to_sleep(pgdat, order, classzone_idx,
-						balanced_classzone_idx);
+					    balanced_classzone_idx,
+					    min_ttl_protected);
 			order = pgdat->kswapd_max_order;
 			classzone_idx = pgdat->classzone_idx;
 			new_order = order;
@@ -3643,7 +3684,10 @@ static int kswapd(void *p)
 		if (!ret) {
 			trace_mm_vmscan_kswapd_wake(pgdat->node_id, order);
 			balanced_classzone_idx = balance_pgdat(pgdat, order,
-								classzone_idx);
+							       classzone_idx,
+							       &min_ttl_protected);
+		} else {
+			min_ttl_protected = false;
 		}
 	}
 
