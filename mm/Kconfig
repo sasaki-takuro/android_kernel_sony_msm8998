@@ -760,16 +760,16 @@ config LRU_GEN
 	default n
 	help
 	  A high performance multi-generational LRU implementation for page
-	  reclaim. Currently reserved for staged backport; leave N unless
-	  testing MGLRU bring-up.
+	  reclaim (zone-based backport for Linux 4.4). Provides runtime
+	  control via /sys/kernel/mm/lru_gen/{enabled,min_ttl_ms} and
+	  inspection via /sys/kernel/debug/lru_gen.
 
 config LRU_GEN_ENABLED
 	bool "Enable by default"
 	depends on LRU_GEN
 	default n
 	help
-	  This option enables the multi-gen LRU by default.
-
-	  Note: in the current staged backport phase, runtime activation
-	  remains disabled (static key OFF) until the core aging and eviction
-	  engine is implemented.
+	  This option enables the multi-gen LRU by default at boot
+	  (enabled=0x0003: core aging/eviction and page table walks with
+	  look-around). It can still be toggled at runtime via
+	  /sys/kernel/mm/lru_gen/enabled.
