@@ -427,6 +427,7 @@ void workingset_refault(struct page *page, void *shadow)
 	if (refault_distance <= zone_page_state(zone, NR_ACTIVE_FILE)) {
 		inc_zone_state(zone, WORKINGSET_ACTIVATE);
 		SetPageActive(page);
+		SetPageWorkingset(page);
 		workingset_activation(page);
 	}
 }

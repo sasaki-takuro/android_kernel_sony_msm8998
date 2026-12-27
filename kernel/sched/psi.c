@@ -145,7 +145,7 @@ static bool test_state(unsigned int *tasks, enum psi_states state)
 		return unlikely(tasks[NR_MEMSTALL]);
 	case PSI_MEM_FULL:
 		return unlikely(tasks[NR_MEMSTALL] &&
-			tasks[NR_RUNNING] == tasks[NR_MEMSTALL]);
+			tasks[NR_RUNNING] == tasks[NR_MEMSTALL_RUNNING]);
 	case PSI_CPU_SOME:
 		return unlikely(tasks[NR_RUNNING] > tasks[NR_ONCPU]);
 	case PSI_CPU_FULL:
@@ -519,10 +519,11 @@ static void psi_group_change(struct psi_group *group, int cpu,
 		if (groupc->tasks[t]) {
 			groupc->tasks[t]--;
 		} else if (!psi_bug) {
-			printk_deferred(KERN_ERR "psi: task underflow! cpu=%d t=%d tasks=[%u %u %u %u] clear=%x set=%x\n",
+			printk_deferred(KERN_ERR "psi: task underflow! cpu=%d t=%d tasks=[%u %u %u %u %u] clear=%x set=%x\n",
 					cpu, t, groupc->tasks[0],
 					groupc->tasks[1], groupc->tasks[2],
-					groupc->tasks[3], clear, set);
+					groupc->tasks[3], groupc->tasks[4],
+					clear, set);
 			psi_bug = 1;
 		}
 	}
@@ -592,13 +593,16 @@ void psi_enqueue(struct task_struct *p, bool wakeup)
 			clear |= TSK_IOWAIT;
 		if (unlikely(p->psi_memstall_migrated)) {
 			p->psi_memstall_migrated = 0;
-			set |= TSK_MEMSTALL;
+			set |= TSK_MEMSTALL | TSK_MEMSTALL_RUNNING;
+		} else if (p->psi_flags & TSK_MEMSTALL) {
+			set |= TSK_MEMSTALL_RUNNING;
 		}
 	} else if (p->psi_flags & TSK_MEMSTALL) {
 		struct psi_group *group;
 		void *iter = NULL;
 		int cpu = task_cpu(p);
 
+		set |= TSK_MEMSTALL_RUNNING;
 		while ((group = iterate_groups(p, &iter)))
 			psi_group_change(group, cpu, 0, TSK_MEMSTALL, true);
 	}
@@ -623,6 +627,11 @@ void psi_dequeue(struct task_struct *p, bool sleep)
 	if (sleep)
 		return;
 
+	if (p->psi_flags & TSK_MEMSTALL)
+		clear |= TSK_MEMSTALL_RUNNING;
+
+	psi_task_change(p, clear, 0);
+
 	if (p->psi_flags & TSK_MEMSTALL) {
 		struct psi_group *group;
 		void *iter = NULL;
@@ -631,8 +640,6 @@ void psi_dequeue(struct task_struct *p, bool sleep)
 		while ((group = iterate_groups(p, &iter)))
 			psi_group_change(group, cpu, TSK_MEMSTALL, 0, false);
 	}
-
-	psi_task_change(p, clear, 0);
 }
 
 void psi_ttwu_dequeue(struct task_struct *p)
@@ -723,6 +730,8 @@ void psi_task_switch(struct task_struct *prev, struct task_struct *next,
 			clear |= TSK_RUNNING;
 			if (prev->in_iowait)
 				set |= TSK_IOWAIT;
+			if (prev->psi_flags & TSK_MEMSTALL)
+				clear |= TSK_MEMSTALL_RUNNING;
 		}
 
 		prev->psi_flags &= ~clear;
@@ -768,7 +777,7 @@ void psi_memstall_enter(unsigned long *flags)
 	local_irq_disable();
 	rq = this_rq();
 	raw_spin_lock(&rq->lock);
-	psi_task_change(current, 0, TSK_MEMSTALL);
+	psi_task_change(current, 0, TSK_MEMSTALL | TSK_MEMSTALL_RUNNING);
 	raw_spin_unlock_irq(&rq->lock);
 }
 
@@ -787,7 +796,7 @@ void psi_memstall_leave(unsigned long *flags)
 	local_irq_disable();
 	rq = this_rq();
 	raw_spin_lock(&rq->lock);
-	psi_task_change(current, TSK_MEMSTALL, 0);
+	psi_task_change(current, TSK_MEMSTALL | TSK_MEMSTALL_RUNNING, 0);
 	raw_spin_unlock_irq(&rq->lock);
 }
 

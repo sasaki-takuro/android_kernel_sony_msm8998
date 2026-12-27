@@ -34,6 +34,7 @@
 #include <linux/memcontrol.h>
 #include <linux/cleancache.h>
 #include <linux/rmap.h>
+#include <linux/psi.h>
 #include "internal.h"
 
 #define CREATE_TRACE_POINTS
@@ -754,33 +755,66 @@ void wait_on_page_bit(struct page *page, int bit_nr)
 {
 	DEFINE_WAIT_BIT(wait, &page->flags, bit_nr);
 
-	if (test_bit(bit_nr, &page->flags))
+	if (test_bit(bit_nr, &page->flags)) {
+		bool thrashing = false;
+		unsigned long pflags;
+
+		if (bit_nr == PG_locked &&
+		    !PageUptodate(page) && PageWorkingset(page)) {
+			psi_memstall_enter(&pflags);
+			thrashing = true;
+		}
 		__wait_on_bit(page_waitqueue(page), &wait, bit_wait_io,
 							TASK_UNINTERRUPTIBLE);
+		if (thrashing)
+			psi_memstall_leave(&pflags);
+	}
 }
 EXPORT_SYMBOL(wait_on_page_bit);
 
 int wait_on_page_bit_killable(struct page *page, int bit_nr)
 {
 	DEFINE_WAIT_BIT(wait, &page->flags, bit_nr);
+	bool thrashing = false;
+	unsigned long pflags;
+	int ret;
 
 	if (!test_bit(bit_nr, &page->flags))
 		return 0;
 
-	return __wait_on_bit(page_waitqueue(page), &wait,
-			     bit_wait_io, TASK_KILLABLE);
+	if (bit_nr == PG_locked &&
+	    !PageUptodate(page) && PageWorkingset(page)) {
+		psi_memstall_enter(&pflags);
+		thrashing = true;
+	}
+	ret = __wait_on_bit(page_waitqueue(page), &wait,
+			    bit_wait_io, TASK_KILLABLE);
+	if (thrashing)
+		psi_memstall_leave(&pflags);
+	return ret;
 }
 
 int wait_on_page_bit_killable_timeout(struct page *page,
 				       int bit_nr, unsigned long timeout)
 {
 	DEFINE_WAIT_BIT(wait, &page->flags, bit_nr);
+	bool thrashing = false;
+	unsigned long pflags;
+	int ret;
 
 	wait.key.timeout = jiffies + timeout;
 	if (!test_bit(bit_nr, &page->flags))
 		return 0;
-	return __wait_on_bit(page_waitqueue(page), &wait,
-			     bit_wait_io_timeout, TASK_KILLABLE);
+	if (bit_nr == PG_locked &&
+	    !PageUptodate(page) && PageWorkingset(page)) {
+		psi_memstall_enter(&pflags);
+		thrashing = true;
+	}
+	ret = __wait_on_bit(page_waitqueue(page), &wait,
+			    bit_wait_io_timeout, TASK_KILLABLE);
+	if (thrashing)
+		psi_memstall_leave(&pflags);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(wait_on_page_bit_killable_timeout);
 
@@ -886,9 +920,17 @@ void __lock_page(struct page *page)
 {
 	struct page *page_head = compound_head(page);
 	DEFINE_WAIT_BIT(wait, &page_head->flags, PG_locked);
+	bool thrashing = false;
+	unsigned long pflags;
 
+	if (!PageUptodate(page_head) && PageWorkingset(page_head)) {
+		psi_memstall_enter(&pflags);
+		thrashing = true;
+	}
 	__wait_on_bit_lock(page_waitqueue(page_head), &wait, bit_wait_io,
 							TASK_UNINTERRUPTIBLE);
+	if (thrashing)
+		psi_memstall_leave(&pflags);
 }
 EXPORT_SYMBOL(__lock_page);
 
@@ -896,9 +938,19 @@ int __lock_page_killable(struct page *page)
 {
 	struct page *page_head = compound_head(page);
 	DEFINE_WAIT_BIT(wait, &page_head->flags, PG_locked);
+	bool thrashing = false;
+	unsigned long pflags;
+	int ret;
 
-	return __wait_on_bit_lock(page_waitqueue(page_head), &wait,
+	if (!PageUptodate(page_head) && PageWorkingset(page_head)) {
+		psi_memstall_enter(&pflags);
+		thrashing = true;
+	}
+	ret = __wait_on_bit_lock(page_waitqueue(page_head), &wait,
 					bit_wait_io, TASK_KILLABLE);
+	if (thrashing)
+		psi_memstall_leave(&pflags);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(__lock_page_killable);
 

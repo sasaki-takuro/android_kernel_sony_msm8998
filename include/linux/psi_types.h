@@ -16,13 +16,15 @@ enum psi_task_count {
 	NR_MEMSTALL,
 	NR_RUNNING,
 	NR_ONCPU,
-	NR_PSI_TASK_COUNTS = 4,
+	NR_MEMSTALL_RUNNING,
+	NR_PSI_TASK_COUNTS = 5,
 };
 
-#define TSK_IOWAIT	(1 << NR_IOWAIT)
-#define TSK_MEMSTALL	(1 << NR_MEMSTALL)
-#define TSK_RUNNING	(1 << NR_RUNNING)
-#define TSK_ONCPU	(1 << NR_ONCPU)
+#define TSK_IOWAIT		(1 << NR_IOWAIT)
+#define TSK_MEMSTALL		(1 << NR_MEMSTALL)
+#define TSK_RUNNING		(1 << NR_RUNNING)
+#define TSK_ONCPU		(1 << NR_ONCPU)
+#define TSK_MEMSTALL_RUNNING	(1 << NR_MEMSTALL_RUNNING)
 
 enum psi_res {
 	PSI_IO,
