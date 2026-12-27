@@ -2249,6 +2249,8 @@ int tcp_disconnect(struct sock *sk, int flags)
 		sk->sk_err = ECONNRESET;
 
 	tcp_clear_xmit_timers(sk);
+	sk->sk_pacing_status = sk->sk_max_pacing_rate != ~0U ?
+			       SK_PACING_NEEDED : SK_PACING_NONE;
 	__skb_queue_purge(&sk->sk_receive_queue);
 	tcp_write_queue_purge(sk);
 	skb_rbtree_purge(&tp->out_of_order_queue);

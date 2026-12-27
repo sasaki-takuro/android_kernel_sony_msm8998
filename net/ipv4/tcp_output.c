@@ -725,9 +725,16 @@ static void tcp_tsq_handler(struct sock *sk)
 {
 	if ((1 << sk->sk_state) &
 	    (TCPF_ESTABLISHED | TCPF_FIN_WAIT1 | TCPF_CLOSING |
-	     TCPF_CLOSE_WAIT  | TCPF_LAST_ACK))
-		tcp_write_xmit(sk, tcp_current_mss(sk), tcp_sk(sk)->nonagle,
+	     TCPF_CLOSE_WAIT  | TCPF_LAST_ACK)) {
+		struct tcp_sock *tp = tcp_sk(sk);
+
+		if (tp->lost_out > tp->retrans_out &&
+		    tp->snd_cwnd > tcp_packets_in_flight(tp))
+			tcp_xmit_retransmit_queue(sk);
+
+		tcp_write_xmit(sk, tcp_current_mss(sk), tp->nonagle,
 			       0, GFP_ATOMIC);
+	}
 }
 /*
  * One tasklet per cpu tries to send more skbs.
@@ -753,6 +760,9 @@ static void tcp_tasklet_func(unsigned long data)
 		list_del(&tp->tsq_node);
 
 		sk = (struct sock *)tp;
+		clear_bit_unlock(TSQ_QUEUED, &tp->tsq_flags);
+		smp_mb__after_atomic();
+
 		bh_lock_sock(sk);
 
 		if (!sock_owned_by_user(sk)) {
@@ -763,7 +773,6 @@ static void tcp_tasklet_func(unsigned long data)
 		}
 		bh_unlock_sock(sk);
 
-		clear_bit(TSQ_QUEUED, &tp->tsq_flags);
 		sk_free(sk);
 	}
 }
@@ -876,6 +885,55 @@ void tcp_wfree(struct sk_buff *skb)
 	}
 out:
 	sk_free(sk);
+}
+
+/* Called from hardirq context when pacing_timer expires.
+ * We cannot acquire bh_lock_sock() here, so defer transmission
+ * to the per-CPU TSQ tasklet, using sk_wmem_alloc refcounting
+ * paired with sk_free() in tcp_tasklet_func().
+ */
+enum hrtimer_restart tcp_pace_kick(struct hrtimer *timer)
+{
+	struct tcp_sock *tp = container_of(timer, struct tcp_sock, pacing_timer);
+	struct sock *sk = (struct sock *)tp;
+
+	if (!test_and_set_bit(TSQ_QUEUED, &tp->tsq_flags)) {
+		unsigned long flags;
+		struct tsq_tasklet *tsq;
+
+		atomic_inc(&sk->sk_wmem_alloc);
+		local_irq_save(flags);
+		tsq = this_cpu_ptr(&tsq_tasklet);
+		list_add(&tp->tsq_node, &tsq->head);
+		tasklet_schedule(&tsq->tasklet);
+		local_irq_restore(flags);
+	}
+	return HRTIMER_NORESTART;
+}
+
+static void tcp_internal_pacing(struct sock *sk, const struct sk_buff *skb)
+{
+	u64 len_ns;
+	u32 rate;
+
+	if (!tcp_needs_internal_pacing(sk))
+		return;
+	rate = READ_ONCE(sk->sk_pacing_rate);
+	if (!rate || rate == ~0U)
+		return;
+
+	/* Should account for header sizes as sch_fq does,
+	 * but lets make things simple.
+	 */
+	len_ns = (u64)skb->len * NSEC_PER_SEC;
+	do_div(len_ns, rate);
+	if (!len_ns)
+		return;
+	if (unlikely(len_ns > NSEC_PER_SEC))
+		len_ns = NSEC_PER_SEC;
+	hrtimer_start(&tcp_sk(sk)->pacing_timer,
+		      ns_to_ktime(len_ns),
+		      HRTIMER_MODE_REL_PINNED);
 }
 
 /* This routine actually transmits TCP packets queued in by
@@ -2078,6 +2136,9 @@ static bool tcp_write_xmit(struct sock *sk, unsigned int mss_now, int nonagle,
 			goto repair; /* Skip network transmission */
 		}
 
+		if (tcp_pacing_check(sk))
+			break;
+
 		cwnd_quota = tcp_cwnd_test(tp, skb);
 		if (!cwnd_quota) {
 			if (push_one == 2)
@@ -2148,6 +2209,8 @@ static bool tcp_write_xmit(struct sock *sk, unsigned int mss_now, int nonagle,
 
 		if (unlikely(tcp_transmit_skb(sk, skb, 1, gfp)))
 			break;
+
+		tcp_internal_pacing(sk, skb);
 
 repair:
 		/* Advance the send_head.  This one is sent out.
@@ -2687,6 +2750,7 @@ int __tcp_retransmit_skb(struct sock *sk, struct sk_buff *skb)
 		if (TCP_SKB_CB(skb)->tcp_flags & TCPHDR_SYN)
 			NET_INC_STATS_BH(sock_net(sk), LINUX_MIB_TCPSYNRETRANS);
 		tp->total_retrans++;
+		tcp_internal_pacing(sk, skb);
 	}
 	return err;
 }
@@ -2800,6 +2864,9 @@ void tcp_xmit_retransmit_queue(struct sock *sk)
 		 * packet counting works out.
 		 */
 		if (tcp_packets_in_flight(tp) >= tp->snd_cwnd)
+			return;
+
+		if (tcp_pacing_check(sk))
 			return;
 
 		if (fwd_rexmitting) {

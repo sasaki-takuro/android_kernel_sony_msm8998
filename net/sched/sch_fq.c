@@ -254,6 +254,9 @@ static struct fq_flow *fq_classify(struct sk_buff *skb, struct fq_sched_data *q)
 		 */
 		sk = (struct sock *)((hash << 1) | 1UL);
 		skb_orphan(skb);
+	} else if (q->rate_enable && sk_fullsock(sk)) {
+		if (sk->sk_pacing_status != SK_PACING_FQ)
+			smp_store_release(&sk->sk_pacing_status, SK_PACING_FQ);
 	}
 
 	root = &q->fq_root[hash_32((u32)(long)sk, q->fq_trees_log)];

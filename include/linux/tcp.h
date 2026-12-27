@@ -19,6 +19,7 @@
 
 
 #include <linux/skbuff.h>
+#include <linux/hrtimer.h>
 #include <net/sock.h>
 #include <net/inet_connection_sock.h>
 #include <net/inet_timewait_sock.h>
@@ -363,6 +364,7 @@ struct tcp_sock {
 	 */
 	struct request_sock *fastopen_rsk;
 	u32	*saved_syn;
+	struct hrtimer	pacing_timer;
 };
 
 enum tsq_flags {

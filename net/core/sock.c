@@ -1026,6 +1026,9 @@ set_rcvbuf:
 		sk->sk_max_pacing_rate = val;
 		sk->sk_pacing_rate = min(sk->sk_pacing_rate,
 					 sk->sk_max_pacing_rate);
+		if (sk->sk_max_pacing_rate != ~0U)
+			cmpxchg(&sk->sk_pacing_status,
+				SK_PACING_NONE, SK_PACING_NEEDED);
 		break;
 
 	case SO_INCOMING_CPU:
@@ -2514,6 +2517,7 @@ void sock_init_data(struct socket *sock, struct sock *sk)
 
 	sk->sk_max_pacing_rate = ~0U;
 	sk->sk_pacing_rate = ~0U;
+	sk->sk_pacing_status = SK_PACING_NONE;
 	sk->sk_incoming_cpu = -1;
 	/*
 	 * Before updating sk_refcnt, we must commit prior changes to memory
