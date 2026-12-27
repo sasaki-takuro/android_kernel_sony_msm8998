@@ -95,6 +95,26 @@ static inline void lru_gen_set_gen(struct page *page, int gen)
 	}
 }
 
+static inline void lru_gen_promote_gen(struct page *page, int gen)
+{
+	unsigned long old_flags, new_flags;
+
+	VM_BUG_ON_PAGE((unsigned int)gen >= MAX_NR_GENS, page);
+
+	old_flags = READ_ONCE(page->flags);
+	for (;;) {
+		unsigned long prev;
+
+		new_flags = (old_flags & ~(LRU_GEN_MASK | LRU_REFS_MASK |
+					   BIT(PG_active))) |
+			    ((unsigned long)(gen + 1) << LRU_GEN_PGOFF);
+		prev = cmpxchg(&page->flags, old_flags, new_flags);
+		if (prev == old_flags)
+			break;
+		old_flags = prev;
+	}
+}
+
 static inline void lru_gen_clear_gen(struct page *page)
 {
 	unsigned long old_flags, new_flags;

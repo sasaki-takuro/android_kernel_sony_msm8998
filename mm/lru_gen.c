@@ -54,8 +54,11 @@
 #define LRU_GEN_MIGRATE_BATCH		256
 #define LRU_GEN_FOLD_BATCH		64
 #define LRU_GEN_WALK_BATCH		64
+#define LRU_GEN_TLB_BATCH		LRU_GEN_WALK_BATCH
 #define LRU_GEN_LOOK_AROUND_BATCH	LRU_GEN_WALK_BATCH
 #define LRU_GEN_LOOK_AROUND_SIZE	(LRU_GEN_LOOK_AROUND_BATCH << PAGE_SHIFT)
+#define LRU_GEN_MIN_WALK_PAGES		LRU_GEN_WALK_BATCH
+#define LRU_GEN_MIN_WALK_INTERVAL	HZ
 #define LRU_GEN_MAX_SCAN_BATCH		(SWAP_CLUSTER_MAX * 4)
 
 DEFINE_STATIC_KEY_FALSE(lru_gen_enabled_key);
@@ -152,7 +155,7 @@ void lru_gen_init_lruvec(struct lruvec *lruvec)
 {
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	struct lru_gen_mm_state *mm_state = &lruvec->mm_state;
-	int gen, type, tier;
+	int gen, type, tier, i;
 
 	lrugen->max_seq = MIN_NR_GENS;
 	lrugen->min_seq[0] = 1;
@@ -191,7 +194,9 @@ void lru_gen_init_lruvec(struct lruvec *lruvec)
 	mm_state->tail = &global_mm_list.fifo;
 	init_waitqueue_head(&mm_state->wait);
 	mm_state->nr_walkers = 0;
-	memset(mm_state->stats, 0, sizeof(mm_state->stats));
+	mm_state->last_walk = jiffies - LRU_GEN_MIN_WALK_INTERVAL;
+	for (i = 0; i < NR_MM_STATS; i++)
+		atomic_long_set(&mm_state->stats[i], 0);
 }
 
 void lru_gen_init_mm(struct mm_struct *mm)
@@ -686,7 +691,9 @@ struct lru_gen_mm_walk {
 	int max_gen;
 	bool can_swap;
 	unsigned int nr_batch;
+	unsigned int nr_tlb;
 	struct page *batch[LRU_GEN_WALK_BATCH];
+	unsigned long tlb_addrs[LRU_GEN_TLB_BATCH];
 	unsigned long mm_stats[NR_MM_STATS];
 };
 
@@ -699,17 +706,54 @@ static inline bool lru_gen_need_tlb_flush(void)
 #endif
 }
 
+static void lru_gen_flush_tlb(struct vm_area_struct *vma,
+			      struct lru_gen_mm_walk *walk)
+{
+	unsigned int i, n = walk->nr_tlb;
+
+	if (!n)
+		return;
+
+	walk->nr_tlb = 0;
+
+	if (n == 1) {
+		flush_tlb_page(vma, walk->tlb_addrs[0]);
+		return;
+	}
+
+#ifdef CONFIG_ARM64
+	{
+		unsigned long asid = ASID(vma->vm_mm) << 48;
+
+		dsb(ishst);
+		for (i = 0; i < n; i++) {
+			unsigned long addr = asid | (walk->tlb_addrs[i] >> 12);
+
+			__tlbi(vale1is, addr);
+			__tlbi_user(vale1is, addr);
+		}
+		dsb(ish);
+	}
+#else
+	for (i = 0; i < n; i++)
+		flush_tlb_page(vma, walk->tlb_addrs[i]);
+#endif
+}
+
 static void lru_gen_reset_mm_state(struct lruvec *lruvec, unsigned long seq)
 {
 	struct lru_gen_mm_list *mm_list =
 		lru_gen_get_mm_list(lruvec_memcg(lruvec));
 	struct lru_gen_mm_state *mm_state = &lruvec->mm_state;
+	int i;
 
 	spin_lock(&mm_list->lock);
 	mm_state->seq = seq;
 	mm_state->head = &mm_list->fifo;
 	mm_state->tail = &mm_list->fifo;
-	memset(mm_state->stats, 0, sizeof(mm_state->stats));
+	mm_state->last_walk = jiffies - LRU_GEN_MIN_WALK_INTERVAL;
+	for (i = 0; i < NR_MM_STATS; i++)
+		atomic_long_set(&mm_state->stats[i], 0);
 	spin_unlock(&mm_list->lock);
 }
 
@@ -766,7 +810,7 @@ static void lru_gen_promote_batch(struct lru_gen_mm_walk *walk)
 			type = page_is_file_cache(page);
 			VM_BUG_ON_PAGE(PageActive(page), page);
 
-			lru_gen_set_gen(page, new_gen);
+			lru_gen_promote_gen(page, new_gen);
 			lru_gen_update_size(lruvec, page, old_gen, new_gen);
 			list_move(&page->lru, &lrugen->lists[new_gen][type]);
 		}
@@ -780,9 +824,7 @@ static void lru_gen_promote_batch(struct lru_gen_mm_walk *walk)
 
 static bool lru_gen_scan_pte(struct lru_gen_mm_walk *walk,
 			     unsigned long addr, pte_t *pte,
-			     bool clear_max_gen,
-			     unsigned long *flush_start,
-			     unsigned long *flush_end)
+			     bool clear_max_gen)
 {
 	pte_t ptent = *pte;
 	unsigned long pfn;
@@ -835,10 +877,8 @@ static bool lru_gen_scan_pte(struct lru_gen_mm_walk *walk,
 	else
 		walk->mm_stats[MM_LOOK_AROUND_YOUNG]++;
 
-	if (addr < *flush_start)
-		*flush_start = addr;
-	if (addr + PAGE_SIZE > *flush_end)
-		*flush_end = addr + PAGE_SIZE;
+	if (lru_gen_need_tlb_flush() && walk->nr_tlb < LRU_GEN_TLB_BATCH)
+		walk->tlb_addrs[walk->nr_tlb++] = addr;
 
 	if (gen != walk->max_gen &&
 	    walk->nr_batch < LRU_GEN_WALK_BATCH &&
@@ -854,25 +894,18 @@ static void walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
 	struct vm_area_struct *vma = walk->vma;
 	struct mm_struct *mm = vma->vm_mm;
 	unsigned long addr = start;
-	unsigned long flush_start = end;
-	unsigned long flush_end = start;
 	spinlock_t *ptl;
 	pte_t *pte;
 
 	pte = pte_offset_map_lock(mm, pmd, addr, &ptl);
 
 	for (;;) {
-		if (lru_gen_scan_pte(walk, addr, pte, true,
-				     &flush_start, &flush_end) &&
-		    walk->nr_batch == LRU_GEN_WALK_BATCH) {
+		if (lru_gen_scan_pte(walk, addr, pte, true) &&
+		    (walk->nr_batch == LRU_GEN_WALK_BATCH ||
+		     walk->nr_tlb == LRU_GEN_TLB_BATCH)) {
 			pte_unmap_unlock(pte, ptl);
 
-			if (lru_gen_need_tlb_flush() &&
-			    flush_start < flush_end) {
-				flush_tlb_range(vma, flush_start, flush_end);
-				flush_start = end;
-				flush_end = start;
-			}
+			lru_gen_flush_tlb(vma, walk);
 			lru_gen_promote_batch(walk);
 
 			if (addr >= end - PAGE_SIZE)
@@ -892,9 +925,7 @@ static void walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
 
 	pte_unmap_unlock(pte, ptl);
 
-	if (lru_gen_need_tlb_flush() && flush_start < flush_end)
-		flush_tlb_range(vma, flush_start, flush_end);
-
+	lru_gen_flush_tlb(vma, walk);
 	lru_gen_promote_batch(walk);
 }
 
@@ -913,10 +944,10 @@ bool lru_gen_look_around(struct page *page, struct vm_area_struct *vma,
 	struct lruvec *lruvec = mem_cgroup_page_lruvec(page, zone);
 	struct lru_gen_mm_walk walk;
 	unsigned long aligned, start, end;
-	unsigned long flush_start, flush_end;
 
 	BUILD_BUG_ON(LRU_GEN_LOOK_AROUND_SIZE > PMD_SIZE ||
 		     (PMD_SIZE & (LRU_GEN_LOOK_AROUND_SIZE - 1)));
+	BUILD_BUG_ON(LRU_GEN_LOOK_AROUND_BATCH > LRU_GEN_TLB_BATCH);
 
 #ifdef CONFIG_ARM64
 	if (!pte_valid(*pte) || unlikely(pte_cont(*pte))) {
@@ -930,15 +961,9 @@ bool lru_gen_look_around(struct page *page, struct vm_area_struct *vma,
 		return false;
 	}
 
-	flush_start = address;
-	flush_end = address + PAGE_SIZE;
-
 	if (!READ_ONCE(lruvec->lrugen.enabled)) {
 		pte_unmap_unlock(pte, ptl);
-		if (lru_gen_need_tlb_flush())
-			flush_tlb_range(vma, flush_start, flush_end);
-		else
-			flush_tlb_page(vma, address);
+		flush_tlb_page(vma, address);
 		return true;
 	}
 
@@ -955,6 +980,7 @@ bool lru_gen_look_around(struct page *page, struct vm_area_struct *vma,
 	walk.max_seq = READ_ONCE(lruvec->lrugen.max_seq);
 	walk.max_gen = lru_gen_from_seq(walk.max_seq);
 	walk.can_swap = get_nr_swap_pages() > 0;
+	walk.tlb_addrs[walk.nr_tlb++] = address;
 	walk.mm_stats[MM_LOOK_AROUND] = 1;
 
 	if (likely(address >= start && address < end)) {
@@ -963,8 +989,7 @@ bool lru_gen_look_around(struct page *page, struct vm_area_struct *vma,
 
 		for (;;) {
 			if (addr != address)
-				lru_gen_scan_pte(&walk, addr, cur_pte, false,
-						 &flush_start, &flush_end);
+				lru_gen_scan_pte(&walk, addr, cur_pte, false);
 
 			if (addr >= end - PAGE_SIZE)
 				break;
@@ -975,25 +1000,14 @@ bool lru_gen_look_around(struct page *page, struct vm_area_struct *vma,
 
 	pte_unmap_unlock(pte, ptl);
 
-	if (lru_gen_need_tlb_flush())
-		flush_tlb_range(vma, flush_start, flush_end);
-	else
-		flush_tlb_page(vma, address);
-
+	lru_gen_flush_tlb(vma, &walk);
 	lru_gen_promote_batch(&walk);
 
-	{
-		struct lru_gen_mm_list *mm_list =
-			lru_gen_get_mm_list(lruvec_memcg(lruvec));
-		struct lru_gen_mm_state *mm_state = &lruvec->mm_state;
-
-		spin_lock(&mm_list->lock);
-		mm_state->stats[MM_LOOK_AROUND] +=
-			walk.mm_stats[MM_LOOK_AROUND];
-		mm_state->stats[MM_LOOK_AROUND_YOUNG] +=
-			walk.mm_stats[MM_LOOK_AROUND_YOUNG];
-		spin_unlock(&mm_list->lock);
-	}
+	atomic_long_add(walk.mm_stats[MM_LOOK_AROUND],
+			&lruvec->mm_state.stats[MM_LOOK_AROUND]);
+	if (walk.mm_stats[MM_LOOK_AROUND_YOUNG])
+		atomic_long_add(walk.mm_stats[MM_LOOK_AROUND_YOUNG],
+				&lruvec->mm_state.stats[MM_LOOK_AROUND_YOUNG]);
 
 	return true;
 }
@@ -1075,6 +1089,11 @@ static bool should_skip_vma(struct vm_area_struct *vma, bool can_swap)
 static void walk_mm(struct mm_struct *mm, struct lru_gen_mm_walk *walk)
 {
 	struct vm_area_struct *vma;
+
+	if (!get_mm_rss(mm))
+		return;
+	if (!walk->can_swap && !get_mm_counter(mm, MM_FILEPAGES))
+		return;
 
 	if (!down_read_trylock(&mm->mmap_sem))
 		return;
@@ -1230,18 +1249,43 @@ static bool walk_mm_list(struct lruvec *lruvec, unsigned long max_seq,
 	}
 
 	if (walk.mm_stats[MM_LEAF_TOTAL]) {
-		struct lru_gen_mm_list *mm_list =
-			lru_gen_get_mm_list(lruvec_memcg(lruvec));
 		struct lru_gen_mm_state *mm_state = &lruvec->mm_state;
 		int i;
 
-		spin_lock(&mm_list->lock);
-		for (i = 0; i < NR_MM_STATS; i++)
-			mm_state->stats[i] += walk.mm_stats[i];
-		spin_unlock(&mm_list->lock);
+		for (i = 0; i < NR_MM_STATS; i++) {
+			if (walk.mm_stats[i])
+				atomic_long_add(walk.mm_stats[i],
+						&mm_state->stats[i]);
+		}
 	}
 
+	if (last)
+		WRITE_ONCE(lruvec->mm_state.last_walk, jiffies);
+
 	return last;
+}
+
+static bool should_walk_mm(struct lruvec *lruvec, bool can_swap)
+{
+	struct lru_gen_mm_state *mm_state = &lruvec->mm_state;
+	struct zone *zone = lruvec_zone(lruvec);
+	unsigned long mapped;
+
+	/* Join an already-running walk rather than advancing max_seq under it. */
+	if (READ_ONCE(mm_state->nr_walkers))
+		return true;
+
+	mapped = zone_page_state(zone, NR_FILE_MAPPED);
+	if (can_swap)
+		mapped += zone_page_state(zone, NR_ANON_PAGES);
+	if (mapped < LRU_GEN_MIN_WALK_PAGES)
+		return false;
+
+	if (time_is_after_jiffies(READ_ONCE(mm_state->last_walk) +
+				  LRU_GEN_MIN_WALK_INTERVAL))
+		return false;
+
+	return true;
 }
 
 /*
@@ -1249,14 +1293,15 @@ static bool walk_mm_list(struct lruvec *lruvec, unsigned long max_seq,
  * first when LRU_GEN_MM_WALK is enabled.
  */
 static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long max_seq,
-			       bool can_swap, bool walk_mm)
+			       bool can_swap, bool walk_mm, bool force_walk)
 {
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	struct zone *zone = lruvec_zone(lruvec);
 	int prev, next, type, tier;
 	bool success = false;
 
-	if (walk_mm && lru_gen_mm_walk_enabled()) {
+	if (walk_mm && lru_gen_mm_walk_enabled() &&
+	    (force_walk || should_walk_mm(lruvec, can_swap))) {
 		bool can_age = false;
 
 		lruvec_lock_irq(lruvec);
@@ -1372,7 +1417,8 @@ static void age_lruvec(struct lruvec *lruvec, bool can_swap)
 		if (i > 0 && !need_aging)
 			break;
 
-		if (!try_to_inc_max_seq(lruvec, max_seq, can_swap, i == 0))
+		if (!try_to_inc_max_seq(lruvec, max_seq, can_swap,
+					i == 0, false))
 			break;
 
 		if (!need_aging)
@@ -2408,12 +2454,13 @@ static void lru_gen_show_lruvec(struct seq_file *m,
 
 	spin_lock(&mm_list->lock);
 	nr_mms = mm_list->nr_mms;
-	leaf_total = lruvec->mm_state.stats[MM_LEAF_TOTAL];
-	leaf_old = lruvec->mm_state.stats[MM_LEAF_OLD];
-	leaf_young = lruvec->mm_state.stats[MM_LEAF_YOUNG];
-	look_calls = lruvec->mm_state.stats[MM_LOOK_AROUND];
-	look_young = lruvec->mm_state.stats[MM_LOOK_AROUND_YOUNG];
 	spin_unlock(&mm_list->lock);
+
+	leaf_total = atomic_long_read(&lruvec->mm_state.stats[MM_LEAF_TOTAL]);
+	leaf_old = atomic_long_read(&lruvec->mm_state.stats[MM_LEAF_OLD]);
+	leaf_young = atomic_long_read(&lruvec->mm_state.stats[MM_LEAF_YOUNG]);
+	look_calls = atomic_long_read(&lruvec->mm_state.stats[MM_LOOK_AROUND]);
+	look_young = atomic_long_read(&lruvec->mm_state.stats[MM_LOOK_AROUND_YOUNG]);
 
 	seq_printf(m, " node %5d zone %2d (%s) mms %lu enabled %d walk %lu/%lu/%lu look %lu/%lu\n",
 		   zone_to_nid(zone), zone_id(zone), zone->name,
@@ -2467,7 +2514,7 @@ static int lru_gen_show(struct seq_file *m, void *v)
 static int lru_gen_run_aging_cmd(struct lruvec *lruvec, unsigned long seq,
 				 bool can_swap)
 {
-	if (!try_to_inc_max_seq(lruvec, seq, can_swap, true))
+	if (!try_to_inc_max_seq(lruvec, seq, can_swap, true, true))
 		return -EINVAL;
 
 	return 0;

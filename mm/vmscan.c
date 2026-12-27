@@ -1518,20 +1518,32 @@ static int __too_many_isolated(struct zone *zone, int file,
 		if (safe) {
 			inactive = zone_page_state_snapshot(zone,
 					NR_INACTIVE_FILE);
+			if (lru_gen_enabled())
+				inactive += zone_page_state_snapshot(zone,
+						NR_ACTIVE_FILE);
 			isolated = zone_page_state_snapshot(zone,
 					NR_ISOLATED_FILE);
 		} else {
 			inactive = zone_page_state(zone, NR_INACTIVE_FILE);
+			if (lru_gen_enabled())
+				inactive += zone_page_state(zone,
+						NR_ACTIVE_FILE);
 			isolated = zone_page_state(zone, NR_ISOLATED_FILE);
 		}
 	} else {
 		if (safe) {
 			inactive = zone_page_state_snapshot(zone,
 					NR_INACTIVE_ANON);
+			if (lru_gen_enabled())
+				inactive += zone_page_state_snapshot(zone,
+						NR_ACTIVE_ANON);
 			isolated = zone_page_state_snapshot(zone,
 					NR_ISOLATED_ANON);
 		} else {
 			inactive = zone_page_state(zone, NR_INACTIVE_ANON);
+			if (lru_gen_enabled())
+				inactive += zone_page_state(zone,
+						NR_ACTIVE_ANON);
 			isolated = zone_page_state(zone, NR_ISOLATED_ANON);
 		}
 	}

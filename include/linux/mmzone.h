@@ -338,8 +338,10 @@ struct lru_gen_mm_state {
 	wait_queue_head_t wait;
 	/* the number of concurrent page table walkers */
 	int nr_walkers;
-	/* cumulative page table walk statistics */
-	unsigned long stats[NR_MM_STATS];
+	/* jiffies timestamp of the last completed page table walk */
+	unsigned long last_walk;
+	/* cumulative page table walk statistics (lockless) */
+	atomic_long_t stats[NR_MM_STATS];
 };
 
 #ifdef CONFIG_MEMCG

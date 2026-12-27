@@ -899,6 +899,7 @@ static int page_referenced_one(struct page *page, struct vm_area_struct *vma,
 		}
 
 		if (lru_gen_mm_walk_enabled() &&
+		    !pra->referenced &&
 		    !(vma->vm_flags & (VM_SEQ_READ | VM_SPECIAL)) &&
 		    !is_vm_hugetlb_page(vma) &&
 		    (vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC)) &&
