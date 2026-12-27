@@ -124,6 +124,210 @@ void update_rq_clock(struct rq *rq)
 	update_rq_clock_task(rq, delta);
 }
 
+#ifdef CONFIG_UCLAMP_TASK
+/*
+ * Global utilization clamp constraints:
+ * - sysctl_sched_uclamp_util_min: system-wide minimum floor (default: 0)
+ * - sysctl_sched_uclamp_util_max: system-wide maximum cap   (default: 1024)
+ */
+unsigned int sysctl_sched_uclamp_util_min;
+unsigned int sysctl_sched_uclamp_util_max = SCHED_CAPACITY_SCALE;
+
+/* Serialize global sysctl uclamp updates */
+static DEFINE_MUTEX(uclamp_mutex);
+
+/* Default clamp values for tasks without explicit user-space request */
+static struct uclamp_se uclamp_default[UCLAMP_CNT];
+
+int sysctl_sched_uclamp_handler(struct ctl_table *table, int write,
+				void __user *buffer, size_t *lenp,
+				loff_t *ppos)
+{
+	unsigned int old_min, old_max;
+	int result;
+
+	mutex_lock(&uclamp_mutex);
+	old_min = sysctl_sched_uclamp_util_min;
+	old_max = sysctl_sched_uclamp_util_max;
+
+	result = proc_dointvec(table, write, buffer, lenp, ppos);
+	if (result)
+		goto undo;
+	if (!write)
+		goto done;
+
+	if (sysctl_sched_uclamp_util_min > sysctl_sched_uclamp_util_max ||
+	    sysctl_sched_uclamp_util_max > SCHED_CAPACITY_SCALE) {
+		result = -EINVAL;
+		goto undo;
+	}
+
+	uclamp_se_set(&uclamp_default[UCLAMP_MIN],
+		      sysctl_sched_uclamp_util_min, false);
+	uclamp_se_set(&uclamp_default[UCLAMP_MAX],
+		      sysctl_sched_uclamp_util_max, false);
+
+	/*
+	 * TODO(Phase 2): refresh active rq uclamp buckets when global
+	 * sysctl clamp bounds change.
+	 */
+	goto done;
+
+undo:
+	sysctl_sched_uclamp_util_min = old_min;
+	sysctl_sched_uclamp_util_max = old_max;
+done:
+	mutex_unlock(&uclamp_mutex);
+
+	return result;
+}
+
+static void uclamp_init_task(struct task_struct *p)
+{
+	enum uclamp_id clamp_id;
+
+	for_each_clamp_id(clamp_id) {
+		unsigned int val = uclamp_none(clamp_id);
+
+		p->uclamp_req[clamp_id].active = false;
+		uclamp_se_set(&p->uclamp_req[clamp_id], val, false);
+		p->uclamp[clamp_id].active = false;
+		uclamp_se_set(&p->uclamp[clamp_id], val, false);
+	}
+}
+
+static inline void uclamp_clear_active(struct task_struct *p)
+{
+	enum uclamp_id clamp_id;
+
+	for_each_clamp_id(clamp_id)
+		p->uclamp[clamp_id].active = false;
+}
+
+static void uclamp_fork(struct task_struct *p)
+{
+	uclamp_clear_active(p);
+
+	if (likely(!p->sched_reset_on_fork))
+		return;
+
+	uclamp_init_task(p);
+}
+
+static int uclamp_validate(struct task_struct *p,
+			   const struct sched_attr *attr, bool user)
+{
+	unsigned int lower_bound = p->uclamp_req[UCLAMP_MIN].value;
+	unsigned int upper_bound = p->uclamp_req[UCLAMP_MAX].value;
+
+	if (!(attr->sched_flags & SCHED_FLAG_UTIL_CLAMP))
+		return 0;
+
+	if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP_MIN) {
+		lower_bound = attr->sched_util_min;
+		if (lower_bound > SCHED_CAPACITY_SCALE)
+			return -EINVAL;
+		if (user && !capable(CAP_SYS_NICE) &&
+		    lower_bound > p->uclamp_req[UCLAMP_MIN].value)
+			return -EPERM;
+	}
+
+	if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP_MAX) {
+		upper_bound = attr->sched_util_max;
+		if (upper_bound > SCHED_CAPACITY_SCALE)
+			return -EINVAL;
+		if (user && !capable(CAP_SYS_NICE) &&
+		    upper_bound > p->uclamp_req[UCLAMP_MAX].value)
+			return -EPERM;
+	}
+
+	if (lower_bound > upper_bound)
+		return -EINVAL;
+
+	return 0;
+}
+
+static int uclamp_validate_locked(struct task_struct *p,
+				  const struct sched_attr *attr)
+{
+	unsigned int lower_bound = p->uclamp_req[UCLAMP_MIN].value;
+	unsigned int upper_bound = p->uclamp_req[UCLAMP_MAX].value;
+
+	if (!(attr->sched_flags & SCHED_FLAG_UTIL_CLAMP))
+		return 0;
+
+	if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP_MIN)
+		lower_bound = attr->sched_util_min;
+	if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP_MAX)
+		upper_bound = attr->sched_util_max;
+
+	if (lower_bound > upper_bound || upper_bound > SCHED_CAPACITY_SCALE)
+		return -EINVAL;
+
+	return 0;
+}
+
+static void __setscheduler_uclamp(struct task_struct *p,
+				  const struct sched_attr *attr)
+{
+	if (!(attr->sched_flags & SCHED_FLAG_UTIL_CLAMP))
+		return;
+
+	if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP_MIN) {
+		uclamp_se_set(&p->uclamp_req[UCLAMP_MIN],
+			      attr->sched_util_min, true);
+		uclamp_se_set(&p->uclamp[UCLAMP_MIN],
+			      uclamp_eff_value(p, UCLAMP_MIN), true);
+	}
+
+	if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP_MAX) {
+		uclamp_se_set(&p->uclamp_req[UCLAMP_MAX],
+			      attr->sched_util_max, true);
+		uclamp_se_set(&p->uclamp[UCLAMP_MAX],
+			      uclamp_eff_value(p, UCLAMP_MAX), true);
+	}
+
+	/*
+	 * TODO(Phase 2): update active rq uclamp buckets when task is
+	 * runnable and notify cpufreq via cpufreq_update_util().
+	 */
+}
+
+static void __init init_uclamp(void)
+{
+	enum uclamp_id clamp_id;
+
+	BUILD_BUG_ON(sizeof(struct sched_attr) != SCHED_ATTR_SIZE_VER1);
+	BUILD_BUG_ON(UCLAMP_BUCKETS > 32);
+
+	for_each_clamp_id(clamp_id) {
+		unsigned int val = uclamp_none(clamp_id);
+
+		uclamp_default[clamp_id].active = false;
+		uclamp_se_set(&uclamp_default[clamp_id], val, false);
+	}
+
+	uclamp_init_task(&init_task);
+}
+#else /* !CONFIG_UCLAMP_TASK */
+static inline void uclamp_init_task(struct task_struct *p) { }
+static inline void uclamp_clear_active(struct task_struct *p) { }
+static inline void uclamp_fork(struct task_struct *p) { }
+static inline int uclamp_validate(struct task_struct *p,
+				  const struct sched_attr *attr, bool user)
+{
+	return -EOPNOTSUPP;
+}
+static inline int uclamp_validate_locked(struct task_struct *p,
+					 const struct sched_attr *attr)
+{
+	return 0;
+}
+static inline void __setscheduler_uclamp(struct task_struct *p,
+					 const struct sched_attr *attr) { }
+static inline void init_uclamp(void) { }
+#endif /* CONFIG_UCLAMP_TASK */
+
 /*
  * Debugging: various feature bits
  */
@@ -2419,6 +2623,7 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 	RB_CLEAR_NODE(&p->dl.rb_node);
 	init_dl_task_timer(&p->dl);
 	__dl_clear_params(p);
+	uclamp_clear_active(p);
 
 	init_rt_schedtune_timer(&p->rt);
 	INIT_LIST_HEAD(&p->rt.run_list);
@@ -2516,6 +2721,8 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 	 * Make sure we do not leak PI boosting priority to the child.
 	 */
 	p->prio = current->normal_prio;
+
+	uclamp_fork(p);
 
 	/*
 	 * Revert to default priority/policy on fork if requested.
@@ -4108,6 +4315,16 @@ static struct task_struct *find_process_by_pid(pid_t pid)
  * absolute deadline will be properly calculated when the task is enqueued
  * for the first time with its new policy.
  */
+#define SCHED_FLAG_DL_MASK	(~(SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP))
+#ifdef CONFIG_UCLAMP_TASK
+#define SCHED_FLAG_SUPPORTED	(SCHED_FLAG_RESET_ON_FORK | \
+				 SCHED_FLAG_KEEP_ALL | \
+				 SCHED_FLAG_UTIL_CLAMP)
+#else
+#define SCHED_FLAG_SUPPORTED	(SCHED_FLAG_RESET_ON_FORK | \
+				 SCHED_FLAG_KEEP_ALL)
+#endif
+
 static void
 __setparam_dl(struct task_struct *p, const struct sched_attr *attr)
 {
@@ -4116,7 +4333,7 @@ __setparam_dl(struct task_struct *p, const struct sched_attr *attr)
 	dl_se->dl_runtime = attr->sched_runtime;
 	dl_se->dl_deadline = attr->sched_deadline;
 	dl_se->dl_period = attr->sched_period ?: dl_se->dl_deadline;
-	dl_se->flags = attr->sched_flags;
+	dl_se->flags = attr->sched_flags & SCHED_FLAG_DL_MASK;
 	dl_se->dl_bw = to_ratio(dl_se->dl_period, dl_se->dl_runtime);
 	dl_se->dl_density = to_ratio(dl_se->dl_deadline, dl_se->dl_runtime);
 
@@ -4272,7 +4489,7 @@ static bool dl_param_changed(struct task_struct *p,
 	if (dl_se->dl_runtime != attr->sched_runtime ||
 		dl_se->dl_deadline != attr->sched_deadline ||
 		dl_se->dl_period != attr->sched_period ||
-		dl_se->flags != attr->sched_flags)
+		dl_se->flags != (attr->sched_flags & SCHED_FLAG_DL_MASK))
 		return true;
 
 	return false;
@@ -4282,43 +4499,69 @@ static int __sched_setscheduler(struct task_struct *p,
 				const struct sched_attr *attr,
 				bool user, bool pi)
 {
-	int newprio = dl_policy(attr->sched_policy) ? MAX_DL_PRIO - 1 :
-		      MAX_RT_PRIO - 1 - attr->sched_priority;
-	int retval, oldprio, oldpolicy = -1, queued, running;
-	int new_effective_prio, policy = attr->sched_policy;
+	struct sched_attr local_attr;
+	int newprio, retval, oldprio, oldpolicy = -1, queued, running;
+	int new_effective_prio, policy;
 	unsigned long flags;
 	const struct sched_class *prev_class;
 	struct rq *rq;
 	int reset_on_fork;
 	int queue_flags = DEQUEUE_SAVE | DEQUEUE_MOVE;
+	bool keep_policy, keep_params;
 
 	/* The pi code expects interrupts enabled */
 	BUG_ON(pi && in_interrupt());
+
+	if (attr->sched_flags & ~SCHED_FLAG_SUPPORTED)
+		return -EINVAL;
+
+	keep_policy = !!(attr->sched_flags & SCHED_FLAG_KEEP_POLICY);
+	keep_params = !!(attr->sched_flags & SCHED_FLAG_KEEP_PARAMS);
+
 recheck:
+	local_attr = *attr;
+	policy = keep_policy ? SETPARAM_POLICY : local_attr.sched_policy;
+
 	/* double check policy once rq lock held */
 	if (policy < 0) {
-		reset_on_fork = p->sched_reset_on_fork;
+		reset_on_fork = p->sched_reset_on_fork ||
+			!!(local_attr.sched_flags & SCHED_FLAG_RESET_ON_FORK);
 		policy = oldpolicy = p->policy;
+		local_attr.sched_policy = policy;
 	} else {
-		reset_on_fork = !!(attr->sched_flags & SCHED_FLAG_RESET_ON_FORK);
+		reset_on_fork = !!(local_attr.sched_flags & SCHED_FLAG_RESET_ON_FORK);
 
 		if (!valid_policy(policy))
 			return -EINVAL;
 	}
 
-	if (attr->sched_flags & ~(SCHED_FLAG_RESET_ON_FORK))
-		return -EINVAL;
+	if (keep_params) {
+		if (dl_policy(policy)) {
+			local_attr.sched_priority = 0;
+			local_attr.sched_runtime = p->dl.dl_runtime;
+			local_attr.sched_deadline = p->dl.dl_deadline;
+			local_attr.sched_period = p->dl.dl_period;
+		} else if (rt_policy(policy)) {
+			local_attr.sched_priority = p->rt_priority;
+		} else {
+			local_attr.sched_priority = 0;
+			local_attr.sched_nice = task_nice(p);
+		}
+	}
+
+	newprio = dl_policy(policy) ? MAX_DL_PRIO - 1 :
+		  MAX_RT_PRIO - 1 - local_attr.sched_priority;
 
 	/*
 	 * Valid priorities for SCHED_FIFO and SCHED_RR are
 	 * 1..MAX_USER_RT_PRIO-1, valid priority for SCHED_NORMAL,
 	 * SCHED_BATCH and SCHED_IDLE is 0.
 	 */
-	if ((p->mm && attr->sched_priority > MAX_USER_RT_PRIO-1) ||
-	    (!p->mm && attr->sched_priority > MAX_RT_PRIO-1))
+	if ((p->mm && local_attr.sched_priority > MAX_USER_RT_PRIO-1) ||
+	    (!p->mm && local_attr.sched_priority > MAX_RT_PRIO-1))
 		return -EINVAL;
-	if ((dl_policy(policy) && !__checkparam_dl(attr)) ||
-	    (rt_policy(policy) != (attr->sched_priority != 0)))
+	if ((dl_policy(policy) && !__checkparam_dl(&local_attr)) ||
+	    (rt_policy(policy) != (local_attr.sched_priority != 0)))
 		return -EINVAL;
 
 	/*
@@ -4326,8 +4569,8 @@ recheck:
 	 */
 	if (user && !capable(CAP_SYS_NICE)) {
 		if (fair_policy(policy)) {
-			if (attr->sched_nice < task_nice(p) &&
-			    !can_nice(p, attr->sched_nice))
+			if (local_attr.sched_nice < task_nice(p) &&
+			    !can_nice(p, local_attr.sched_nice))
 				return -EPERM;
 		}
 
@@ -4340,8 +4583,8 @@ recheck:
 				return -EPERM;
 
 			/* can't increase priority */
-			if (attr->sched_priority > p->rt_priority &&
-			    attr->sched_priority > rlim_rtprio)
+			if (local_attr.sched_priority > p->rt_priority &&
+			    local_attr.sched_priority > rlim_rtprio)
 				return -EPERM;
 		}
 
@@ -4372,6 +4615,12 @@ recheck:
 			return -EPERM;
 	}
 
+	if (local_attr.sched_flags & SCHED_FLAG_UTIL_CLAMP) {
+		retval = uclamp_validate(p, &local_attr, user);
+		if (retval)
+			return retval;
+	}
+
 	if (user) {
 		retval = security_task_setscheduler(p);
 		if (retval)
@@ -4397,18 +4646,30 @@ recheck:
 	}
 
 	/*
-	 * If not changing anything there's no need to proceed further,
-	 * but store a possible modification of reset_on_fork.
+	 * If not changing policy/params there's no need to dequeue/enqueue,
+	 * but store a possible modification of reset_on_fork and uclamp.
 	 */
 	if (unlikely(policy == p->policy)) {
-		if (fair_policy(policy) && attr->sched_nice != task_nice(p))
-			goto change;
-		if (rt_policy(policy) && attr->sched_priority != p->rt_priority)
-			goto change;
-		if (dl_policy(policy) && dl_param_changed(p, attr))
-			goto change;
+		if (!keep_params) {
+			if (fair_policy(policy) &&
+			    local_attr.sched_nice != task_nice(p))
+				goto change;
+			if (rt_policy(policy) &&
+			    local_attr.sched_priority != p->rt_priority)
+				goto change;
+			if (dl_policy(policy) &&
+			    dl_param_changed(p, &local_attr))
+				goto change;
+		}
+
+		retval = uclamp_validate_locked(p, &local_attr);
+		if (retval) {
+			task_rq_unlock(rq, p, &flags);
+			return retval;
+		}
 
 		p->sched_reset_on_fork = reset_on_fork;
+		__setscheduler_uclamp(p, &local_attr);
 		task_rq_unlock(rq, p, &flags);
 		return 0;
 	}
@@ -4457,9 +4718,16 @@ change:
 	 * of a SCHED_DEADLINE task) we need to check if enough bandwidth
 	 * is available.
 	 */
-	if ((dl_policy(policy) || dl_task(p)) && dl_overflow(p, policy, attr)) {
+	if ((dl_policy(policy) || dl_task(p)) &&
+	    dl_overflow(p, policy, &local_attr)) {
 		task_rq_unlock(rq, p, &flags);
 		return -EBUSY;
+	}
+
+	retval = uclamp_validate_locked(p, &local_attr);
+	if (retval) {
+		task_rq_unlock(rq, p, &flags);
+		return retval;
 	}
 
 	p->sched_reset_on_fork = reset_on_fork;
@@ -4486,7 +4754,8 @@ change:
 		put_prev_task(rq, p);
 
 	prev_class = p->sched_class;
-	__setscheduler(rq, p, attr, pi);
+	__setscheduler(rq, p, &local_attr, pi);
+	__setscheduler_uclamp(p, &local_attr);
 
 	if (running)
 		p->sched_class->set_curr_task(rq);
@@ -4659,6 +4928,14 @@ static int sched_copy_attr(struct sched_attr __user *uattr,
 		return -EFAULT;
 
 	/*
+	 * Reject uclamp flags if userspace passed a legacy VER0 struct
+	 * that does not carry sched_util_{min,max}.
+	 */
+	if ((attr->sched_flags & SCHED_FLAG_UTIL_CLAMP) &&
+	    size < SCHED_ATTR_SIZE_VER1)
+		return -EINVAL;
+
+	/*
 	 * XXX: do we want to be lenient like existing syscalls; or do we want
 	 * to be strict and return an error on out-of-bounds values?
 	 */
@@ -4721,7 +4998,8 @@ SYSCALL_DEFINE3(sched_setattr, pid_t, pid, struct sched_attr __user *, uattr,
 	if (retval)
 		return retval;
 
-	if ((int)attr.sched_policy < 0)
+	if (!(attr.sched_flags & SCHED_FLAG_KEEP_POLICY) &&
+	    (int)attr.sched_policy < 0)
 		return -EINVAL;
 
 	rcu_read_lock();
@@ -4880,6 +5158,18 @@ SYSCALL_DEFINE4(sched_getattr, pid_t, pid, struct sched_attr __user *, uattr,
 		attr.sched_priority = p->rt_priority;
 	else
 		attr.sched_nice = task_nice(p);
+
+#ifdef CONFIG_UCLAMP_TASK
+	/*
+	 * Populate uclamp fields only when userspace passed at least
+	 * SCHED_ATTR_SIZE_VER1 bytes so legacy VER0 (48-byte) callers
+	 * do not receive -EFBIG from sched_read_attr().
+	 */
+	if (size >= SCHED_ATTR_SIZE_VER1) {
+		attr.sched_util_min = p->uclamp_req[UCLAMP_MIN].value;
+		attr.sched_util_max = p->uclamp_req[UCLAMP_MAX].value;
+	}
+#endif
 
 	rcu_read_unlock();
 
@@ -5510,6 +5800,7 @@ void init_idle(struct task_struct *idle, int cpu)
 	raw_spin_lock(&rq->lock);
 
 	__sched_fork(0, idle);
+	uclamp_init_task(idle);
 
 	idle->state = TASK_RUNNING;
 	idle->se.exec_start = sched_clock();
@@ -8646,6 +8937,7 @@ void __init sched_init(void)
 	set_hmp_defaults();
 
 	set_load_weight(&init_task);
+	init_uclamp();
 
 #ifdef CONFIG_PREEMPT_NOTIFIERS
 	INIT_HLIST_HEAD(&init_task.preempt_notifiers);

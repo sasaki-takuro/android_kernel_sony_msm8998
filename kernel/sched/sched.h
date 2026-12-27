@@ -2938,3 +2938,46 @@ walt_task_in_cum_window_demand(struct rq *rq, struct task_struct *p)
 #else /* arch_scale_freq_capacity */
 #define arch_scale_freq_invariant()     (false)
 #endif
+
+#ifdef CONFIG_UCLAMP_TASK
+#define for_each_clamp_id(clamp_id) \
+	for ((clamp_id) = 0; (clamp_id) < UCLAMP_CNT; (clamp_id)++)
+
+static inline unsigned int uclamp_none(enum uclamp_id clamp_id)
+{
+	if (clamp_id == UCLAMP_MIN)
+		return 0;
+	return SCHED_CAPACITY_SCALE;
+}
+
+static inline unsigned int uclamp_bucket_id(unsigned int clamp_value)
+{
+	return min_t(unsigned int, clamp_value / UCLAMP_BUCKET_DELTA,
+		     UCLAMP_BUCKETS - 1);
+}
+
+static inline void uclamp_se_set(struct uclamp_se *uc_se,
+				 unsigned int value, bool user_defined)
+{
+	uc_se->value = value;
+	uc_se->bucket_id = uclamp_bucket_id(value);
+	uc_se->user_defined = user_defined;
+}
+
+/*
+ * Return the task's effective clamp value constrained by the global
+ * sysctl [sched_util_clamp_min, sched_util_clamp_max] range.
+ */
+static inline unsigned int uclamp_eff_value(struct task_struct *p,
+					    enum uclamp_id clamp_id)
+{
+	unsigned int val = p->uclamp_req[clamp_id].value;
+	unsigned int min_val = READ_ONCE(sysctl_sched_uclamp_util_min);
+	unsigned int max_val = READ_ONCE(sysctl_sched_uclamp_util_max);
+
+	if (unlikely(min_val > max_val))
+		min_val = max_val;
+
+	return clamp(val, min_val, max_val);
+}
+#endif /* CONFIG_UCLAMP_TASK */
