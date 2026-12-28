@@ -7,7 +7,6 @@
 */
 
 #include "fuse_i.h"
-#include "fuse_passthrough.h"
 
 #include <linux/init.h>
 #include <linux/module.h>
@@ -602,9 +601,6 @@ ssize_t fuse_simple_request(struct fuse_conn *fc, struct fuse_args *args)
 			BUG_ON(args->out.numargs != 1);
 			ret = req->out.args[0].size;
 		}
-
-		if (req->passthrough_filp != NULL)
-			args->out.passthrough_filp = req->passthrough_filp;
 	}
 	fuse_put_request(fc, req);
 
@@ -2010,7 +2006,6 @@ static ssize_t fuse_dev_do_write(struct fuse_dev *fud,
 	}
 	fuse_copy_finish(cs);
 
-	fuse_setup_passthrough(fc, req);
 	spin_lock(&fpq->lock);
 	clear_bit(FR_LOCKED, &req->flags);
 	if (!fpq->connected)
@@ -2262,6 +2257,7 @@ void fuse_abort_conn(struct fuse_conn *fc)
 			request_end(fc, req);
 		}
 		end_requests(fc, &to_end2);
+		fuse_passthrough_drain(fc);
 	} else {
 		spin_unlock(&fc->lock);
 	}
@@ -2334,8 +2330,10 @@ static long fuse_dev_ioctl(struct file *file, unsigned int cmd,
 			   unsigned long arg)
 {
 	int err = -ENOTTY;
+	struct fuse_dev *fud;
 
-	if (cmd == FUSE_DEV_IOC_CLONE) {
+	switch (cmd) {
+	case FUSE_DEV_IOC_CLONE: {
 		int oldfd;
 
 		err = -EFAULT;
@@ -2344,7 +2342,7 @@ static long fuse_dev_ioctl(struct file *file, unsigned int cmd,
 
 			err = -EINVAL;
 			if (old) {
-				struct fuse_dev *fud = NULL;
+				fud = NULL;
 
 				/*
 				 * Check against file->f_op because CUSE
@@ -2362,7 +2360,32 @@ static long fuse_dev_ioctl(struct file *file, unsigned int cmd,
 				fput(old);
 			}
 		}
+		break;
 	}
+	case FUSE_DEV_IOC_PASSTHROUGH_OPEN: {
+		u32 lower_fd;
+
+		/*
+		 * Guard against CUSE compat_ioctl sharing fuse_dev_ioctl.
+		 */
+		if (file->f_op != &fuse_dev_operations)
+			break;
+
+		fud = fuse_get_dev(file);
+		if (!fud) {
+			err = -EPERM;
+			break;
+		}
+
+		err = -EFAULT;
+		if (!get_user(lower_fd, (__u32 __user *) arg))
+			err = fuse_passthrough_open(fud, lower_fd);
+		break;
+	}
+	default:
+		break;
+	}
+
 	return err;
 }
 

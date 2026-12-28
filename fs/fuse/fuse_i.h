@@ -23,6 +23,9 @@
 #include <linux/poll.h>
 #include <linux/workqueue.h>
 #include <linux/kref.h>
+#include <linux/idr.h>
+
+#define FUSE_SUPER_MAGIC 0x65735546
 
 /** Max number of pages that can be used in a single read request */
 #define FUSE_MAX_PAGES_PER_REQ 32
@@ -124,6 +127,12 @@ enum {
 
 struct fuse_conn;
 
+/** FUSE passthrough file and credentials */
+struct fuse_passthrough {
+	struct file *filp;
+	const struct cred *cred;
+};
+
 /** FUSE specific file data */
 struct fuse_file {
 	/** Fuse connection for this file */
@@ -159,9 +168,8 @@ struct fuse_file {
 	/** Has flock been performed on this file? */
 	bool flock:1;
 
-	/* the read write file */
-	struct file *passthrough_filp;
-	bool passthrough_enabled;
+	/** Container for data related to the passthrough functionality */
+	struct fuse_passthrough passthrough;
 };
 
 /** One input argument of a request */
@@ -241,7 +249,6 @@ struct fuse_args {
 		unsigned argvar:1;
 		unsigned numargs;
 		struct fuse_arg args[2];
-		struct file *passthrough_filp;
 	} out;
 };
 
@@ -394,9 +401,6 @@ struct fuse_req {
 
 	/** Request is stolen from fuse_file->reserved_req */
 	struct file *stolen_file;
-
-	/** fuse passthrough file  */
-	struct file *passthrough_filp;
 };
 
 struct fuse_iqueue {
@@ -672,6 +676,12 @@ struct fuse_conn {
 
 	/** List of device instances belonging to this connection */
 	struct list_head devices;
+
+	/** IDR for passthrough requests */
+	struct idr passthrough_req;
+
+	/** Spinlock protecting passthrough_req */
+	spinlock_t passthrough_req_lock;
 };
 
 static inline struct fuse_conn *get_fuse_conn_super(struct super_block *sb)
@@ -696,6 +706,8 @@ static inline u64 get_node_id(struct inode *inode)
 
 /** Device operations */
 extern const struct file_operations fuse_dev_operations;
+
+extern const struct file_operations fuse_file_operations;
 
 extern const struct dentry_operations fuse_dentry_operations;
 
@@ -972,5 +984,19 @@ int fuse_do_setattr(struct inode *inode, struct iattr *attr,
 		    struct file *file);
 
 void fuse_set_initialized(struct fuse_conn *fc);
+
+/* passthrough.c */
+int fuse_passthrough_open(struct fuse_dev *fud, u32 lower_fd);
+int fuse_passthrough_setup(struct fuse_conn *fc, struct fuse_file *ff,
+			   struct fuse_open_out *openarg);
+void fuse_passthrough_release(struct fuse_passthrough *passthrough);
+void fuse_passthrough_drain(struct fuse_conn *fc);
+void fuse_passthrough_cleanup(struct fuse_conn *fc);
+ssize_t fuse_passthrough_read_iter(struct kiocb *iocb, struct iov_iter *to);
+ssize_t fuse_passthrough_write_iter(struct kiocb *iocb, struct iov_iter *from);
+int fuse_passthrough_mmap(struct file *file, struct vm_area_struct *vma);
+ssize_t fuse_passthrough_splice_read(struct file *in, loff_t *ppos,
+				     struct pipe_inode_info *pipe, size_t len,
+				     unsigned int flags);
 
 #endif /* _FS_FUSE_I_H */
