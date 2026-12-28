@@ -500,6 +500,7 @@ static int init_binder_logs(struct super_block *sb)
 
 static bool binder_feature_freeze_notification = true;
 static bool binder_feature_oneway_spam_detection = true;
+static bool binder_feature_extended_error = true;
 
 static int binder_features_show(struct seq_file *m, void *unused)
 {
@@ -540,6 +541,12 @@ static int init_binder_features(struct super_block *sb)
 	dentry = binderfs_create_file(dir, "oneway_spam_detection",
 				      &binder_features_fops,
 				      &binder_feature_oneway_spam_detection);
+	if (IS_ERR(dentry))
+		return PTR_ERR(dentry);
+
+	dentry = binderfs_create_file(dir, "extended_error",
+				      &binder_features_fops,
+				      &binder_feature_extended_error);
 	if (IS_ERR(dentry))
 		return PTR_ERR(dentry);
 

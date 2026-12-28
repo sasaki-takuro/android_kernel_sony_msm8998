@@ -606,6 +606,8 @@ enum {
  *                        (only accessed by this thread)
  * @reply_error:          transaction errors reported by target thread
  *                        (protected by @proc->inner_lock)
+ * @ee:                   extended error information from last failed transaction
+ *                        (protected by @proc->inner_lock)
  * @wait:                 wait queue for thread work
  * @stats:                per-thread statistics
  *                        (atomics, no lock needed)
@@ -631,6 +633,7 @@ struct binder_thread {
 	bool process_todo;
 	struct binder_error return_error;
 	struct binder_error reply_error;
+	struct binder_extended_error ee;
 	wait_queue_head_t wait;
 	struct binder_stats stats;
 	atomic_t tmp_ref;
@@ -2158,8 +2161,17 @@ static void binder_free_transaction(struct binder_transaction *t)
 	binder_stats_deleted(BINDER_STAT_TRANSACTION);
 }
 
+static void binder_set_extended_error(struct binder_extended_error *ee,
+				      __u32 id, __u32 command, __s32 param)
+{
+	ee->id = id;
+	ee->command = command;
+	ee->param = param;
+}
+
 static void binder_send_failed_reply(struct binder_transaction *t,
-				     uint32_t error_code)
+				     uint32_t error_code,
+				     int32_t error_param)
 {
 	struct binder_thread *target_thread;
 	struct binder_transaction *next;
@@ -2177,6 +2189,10 @@ static void binder_send_failed_reply(struct binder_transaction *t,
 			binder_pop_transaction_ilocked(target_thread, t);
 			if (target_thread->reply_error.cmd == BR_OK) {
 				target_thread->reply_error.cmd = error_code;
+				binder_set_extended_error(&target_thread->ee,
+							  t->debug_id,
+							  error_code,
+							  error_param);
 				binder_enqueue_thread_work_ilocked(
 					target_thread,
 					&target_thread->reply_error.work);
@@ -2226,7 +2242,7 @@ static void binder_cleanup_transaction(struct binder_transaction *t,
 				       uint32_t error_code)
 {
 	if (t->buffer->target_node && !(t->flags & TF_ONE_WAY)) {
-		binder_send_failed_reply(t, error_code);
+		binder_send_failed_reply(t, error_code, 0);
 	} else {
 		binder_debug(BINDER_DEBUG_DEAD_TRANSACTION,
 			"undelivered transaction %d, %s\n",
@@ -2946,7 +2962,7 @@ static void binder_transaction(struct binder_proc *proc,
 	struct binder_transaction *in_reply_to = NULL;
 	struct binder_transaction_log_entry *e;
 	uint32_t return_error = 0;
-	uint32_t return_error_param = 0;
+	int32_t return_error_param = 0;
 	uint32_t return_error_line = 0;
 	struct binder_buffer_object *last_fixup_obj = NULL;
 	binder_size_t last_fixup_min_off = 0;
@@ -2999,6 +3015,7 @@ static void binder_transaction(struct binder_proc *proc,
 		target_thread = binder_get_txn_from_and_acq_inner(in_reply_to);
 		if (target_thread == NULL) {
 			return_error = BR_DEAD_REPLY;
+			return_error_param = -ESRCH;
 			return_error_line = __LINE__;
 			goto err_dead_binder;
 		}
@@ -3201,7 +3218,7 @@ static void binder_transaction(struct binder_proc *proc,
 		if (extra_buffers_size < added_size) {
 			/* integer overflow of extra_buffers_size */
 			return_error = BR_FAILED_REPLY;
-			return_error_param = EINVAL;
+			return_error_param = -EINVAL;
 			return_error_line = __LINE__;
 			goto err_bad_extra_size;
 		}
@@ -3510,8 +3527,12 @@ static void binder_transaction(struct binder_proc *proc,
 	return;
 
 err_dead_proc_or_thread:
-	if (return_error != BR_FROZEN_REPLY)
+	if (return_error == BR_FROZEN_REPLY) {
+		return_error_param = -EAGAIN;
+	} else {
 		return_error = BR_DEAD_REPLY;
+		return_error_param = -ESRCH;
+	}
 	return_error_line = __LINE__;
 	binder_dequeue_work(proc, tcomplete);
 err_translate_failed:
@@ -3578,10 +3599,16 @@ err_invalid_target_handle:
 		binder_restore_priority(current, in_reply_to->saved_priority);
 		thread->return_error.cmd = BR_TRANSACTION_COMPLETE;
 		binder_enqueue_thread_work(thread, &thread->return_error.work);
-		binder_send_failed_reply(in_reply_to, return_error);
+		binder_send_failed_reply(in_reply_to, return_error,
+					 return_error_param);
 	} else {
+		binder_inner_proc_lock(proc);
 		thread->return_error.cmd = return_error;
-		binder_enqueue_thread_work(thread, &thread->return_error.work);
+		binder_set_extended_error(&thread->ee, t_debug_id,
+					  return_error, return_error_param);
+		binder_enqueue_thread_work_ilocked(thread,
+						   &thread->return_error.work);
+		binder_inner_proc_unlock(proc);
 	}
 }
 
@@ -4882,6 +4909,7 @@ static struct binder_thread *binder_get_thread_ilocked(
 	thread->return_error.cmd = BR_OK;
 	thread->reply_error.work.type = BINDER_WORK_RETURN_ERROR;
 	thread->reply_error.cmd = BR_OK;
+	binder_set_extended_error(&thread->ee, 0, BR_OK, 0);
 	INIT_LIST_HEAD(&new_thread->waiting_thread_node);
 	return thread;
 }
@@ -5017,7 +5045,7 @@ static int binder_thread_release(struct binder_proc *proc,
 		synchronize_rcu();
 
 	if (send_reply)
-		binder_send_failed_reply(send_reply, BR_DEAD_REPLY);
+		binder_send_failed_reply(send_reply, BR_DEAD_REPLY, 0);
 	binder_release_work(proc, &thread->todo);
 	binder_thread_dec_tmpref(thread);
 	return active_transactions;
@@ -5471,6 +5499,23 @@ static int binder_ioctl_get_frozen_info(struct binder_proc *proc,
 	return found ? 0 : -EINVAL;
 }
 
+static int binder_ioctl_get_extended_error(struct binder_thread *thread,
+					   void __user *ubuf)
+{
+	struct binder_proc *proc = thread->proc;
+	struct binder_extended_error ee;
+
+	binder_inner_proc_lock(proc);
+	ee = thread->ee;
+	binder_set_extended_error(&thread->ee, 0, BR_OK, 0);
+	binder_inner_proc_unlock(proc);
+
+	if (copy_to_user(ubuf, &ee, sizeof(ee)))
+		return -EFAULT;
+
+	return 0;
+}
+
 static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	int ret;
@@ -5689,6 +5734,11 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		binder_inner_proc_unlock(proc);
 		break;
 	}
+	case BINDER_GET_EXTENDED_ERROR:
+		ret = binder_ioctl_get_extended_error(thread, ubuf);
+		if (ret < 0)
+			goto err;
+		break;
 	default:
 		ret = -EINVAL;
 		goto err;
