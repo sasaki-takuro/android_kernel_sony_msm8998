@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 /* Bottleneck Bandwidth and RTT (BBR) congestion control for Linux 4.4 */
 #include <linux/module.h>
 #include <net/tcp.h>
@@ -577,6 +578,7 @@ static void __exit bbr_unregister(void)
 module_init(bbr_register);
 module_exit(bbr_unregister);
 
+MODULE_AUTHOR("Van Jacobson <vanj@google.com>");
 MODULE_AUTHOR("Neal Cardwell <ncardwell@google.com>");
 MODULE_AUTHOR("Yuchung Cheng <ycheng@google.com>");
 MODULE_AUTHOR("Soheil Hassas Yeganeh <soheil@google.com>");

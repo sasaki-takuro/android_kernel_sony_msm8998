@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 #include <net/tcp.h>
 
 static inline u32 tcp_stamp_us_delta(u32 t1, u32 t0)
