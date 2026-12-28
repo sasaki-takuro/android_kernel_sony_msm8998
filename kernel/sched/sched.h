@@ -280,6 +280,15 @@ struct task_group {
 #endif
 
 	struct cfs_bandwidth cfs_bandwidth;
+
+#ifdef CONFIG_UCLAMP_TASK_GROUP
+	/* Clamp values requested for a task group */
+	struct uclamp_se	uclamp_req[UCLAMP_CNT];
+	/* Effective clamp values used for a task group */
+	struct uclamp_se	uclamp[UCLAMP_CNT];
+	/* Latency sensitivity hint for wakeup CPU selection */
+	unsigned int		latency_sensitive;
+#endif
 };
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
@@ -3002,21 +3011,55 @@ static inline void uclamp_se_set(struct uclamp_se *uc_se,
 	uc_se->user_defined = user_defined;
 }
 
+#ifdef CONFIG_UCLAMP_TASK_GROUP
+static inline unsigned int uclamp_tg_restrict(struct task_struct *p,
+					      enum uclamp_id clamp_id)
+{
+	struct task_group *tg = task_group(p);
+	unsigned int val = p->uclamp_req[clamp_id].value;
+
+	if (likely(tg)) {
+		struct uclamp_se tg_uc = READ_ONCE(tg->uclamp[clamp_id]);
+
+		if (clamp_id == UCLAMP_MIN)
+			val = max_t(unsigned int, val, tg_uc.value);
+		else
+			val = min_t(unsigned int, val, tg_uc.value);
+	}
+
+	return val;
+}
+#else /* !CONFIG_UCLAMP_TASK_GROUP */
+static inline unsigned int uclamp_tg_restrict(struct task_struct *p,
+					      enum uclamp_id clamp_id)
+{
+	return p->uclamp_req[clamp_id].value;
+}
+#endif /* CONFIG_UCLAMP_TASK_GROUP */
+
 /*
- * Return the task's effective clamp value constrained by the global
+ * Return the task's effective clamp value restricted by its task_group
+ * (when CONFIG_UCLAMP_TASK_GROUP is enabled) and constrained by the global
  * sysctl [sched_util_clamp_min, sched_util_clamp_max] range.
+ * Always guarantees eff_min <= eff_max (UCLAMP_MAX takes precedence).
  */
 static inline unsigned int uclamp_eff_value(struct task_struct *p,
 					    enum uclamp_id clamp_id)
 {
-	unsigned int val = p->uclamp_req[clamp_id].value;
 	unsigned int min_val = READ_ONCE(sysctl_sched_uclamp_util_min);
 	unsigned int max_val = READ_ONCE(sysctl_sched_uclamp_util_max);
+	unsigned int eff_max;
+	unsigned int val;
 
 	if (unlikely(min_val > max_val))
 		min_val = max_val;
 
-	return clamp(val, min_val, max_val);
+	eff_max = clamp(uclamp_tg_restrict(p, UCLAMP_MAX), min_val, max_val);
+	if (clamp_id == UCLAMP_MAX)
+		return eff_max;
+
+	val = clamp(uclamp_tg_restrict(p, UCLAMP_MIN), min_val, max_val);
+	return min(val, eff_max);
 }
 
 static inline unsigned int uclamp_rq_get(struct rq *rq,
@@ -3083,3 +3126,17 @@ static inline unsigned long uclamp_rq_util_with(struct rq *rq,
 	return util;
 }
 #endif /* CONFIG_UCLAMP_TASK */
+
+#ifdef CONFIG_UCLAMP_TASK_GROUP
+static inline bool uclamp_latency_sensitive(struct task_struct *p)
+{
+	struct task_group *tg = task_group(p);
+
+	return likely(tg) ? !!READ_ONCE(tg->latency_sensitive) : false;
+}
+#else /* !CONFIG_UCLAMP_TASK_GROUP */
+static inline bool uclamp_latency_sensitive(struct task_struct *p)
+{
+	return false;
+}
+#endif /* CONFIG_UCLAMP_TASK_GROUP */

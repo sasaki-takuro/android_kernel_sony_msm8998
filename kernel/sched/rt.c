@@ -2138,7 +2138,8 @@ static int find_lowest_rq(struct task_struct *task, int sync)
 
 	boosted = schedtune_task_boost(task) > 0 ||
 		  uclamp_eff_value(task, UCLAMP_MIN) > 0;
-	prefer_idle = schedtune_prefer_idle(task) > 0;
+	prefer_idle = schedtune_prefer_idle(task) > 0 ||
+		      uclamp_latency_sensitive(task);
 	if(boosted || prefer_idle) {
 		return find_best_rt_target(task, cpu, lowest_mask, boosted, prefer_idle);
 	} else {
@@ -2166,6 +2167,7 @@ static int find_lowest_rq(struct task_struct *task, int sync)
 					 * priority*/
 					if (!curr || (schedtune_task_boost(curr) == 0
 					    && schedtune_prefer_idle(curr) == 0
+					    && !uclamp_latency_sensitive(curr)
 					    && uclamp_eff_value(curr, UCLAMP_MIN) == 0)) {
 						rcu_read_unlock();
 						return this_cpu;
@@ -2181,6 +2183,7 @@ static int find_lowest_rq(struct task_struct *task, int sync)
 					 * priority*/
 					if(!curr || (schedtune_task_boost(curr) == 0
 						     && schedtune_prefer_idle(curr) == 0
+						     && !uclamp_latency_sensitive(curr)
 						     && uclamp_eff_value(curr, UCLAMP_MIN) == 0)) {
 						rcu_read_unlock();
 						return best_cpu;

@@ -7885,6 +7885,8 @@ static int select_energy_cpu_brute(struct task_struct *p, int prev_cpu, int sync
 	prefer_idle = 0;
 #endif
 
+	prefer_idle = prefer_idle || uclamp_latency_sensitive(p);
+
 #ifdef CONFIG_UCLAMP_TASK
 	if (!boosted && uclamp_eff_value(p, UCLAMP_MIN) > 0) {
 		int min_cpu = cpu_rq(prev_cpu)->rd->min_cap_orig_cpu;

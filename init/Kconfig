@@ -1447,6 +1447,22 @@ config UCLAMP_BUCKETS_COUNT
 
 	  If in doubt, use the default value.
 
+config UCLAMP_TASK_GROUP
+	bool "Utilization clamping per group of tasks"
+	depends on UCLAMP_TASK
+	depends on CGROUP_SCHED
+	default n
+	help
+	  This feature enables the scheduler to track the clamped utilization
+	  of each CPU based on RUNNABLE tasks currently scheduled on that CPU.
+
+	  When this option is enabled, the user can specify a min and max
+	  CPU utilization allowed for RUNNABLE tasks in a task group via the
+	  CPU cgroup controller (cpu.uclamp.min, cpu.uclamp.max) as well as a
+	  latency sensitivity hint (cpu.uclamp.latency_sensitive).
+
+	  If in doubt, say N.
+
 config SYSFS_DEPRECATED
 	bool "Enable deprecated sysfs features to support old userspace tools"
 	depends on SYSFS
