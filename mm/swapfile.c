@@ -877,8 +877,11 @@ void swap_free(swp_entry_t entry)
 
 	p = swap_info_get(entry);
 	if (p) {
-		swap_entry_free(p, entry, 1);
+		unsigned char usage = swap_entry_free(p, entry, 1);
+
 		spin_unlock(&p->lock);
+		if (!usage)
+			clear_shadow_from_swap_cache(entry);
 	}
 }
 
@@ -891,8 +894,11 @@ void swapcache_free(swp_entry_t entry)
 
 	p = swap_info_get(entry);
 	if (p) {
-		swap_entry_free(p, entry, SWAP_HAS_CACHE);
+		unsigned char usage = swap_entry_free(p, entry, SWAP_HAS_CACHE);
+
 		spin_unlock(&p->lock);
+		if (!usage)
+			clear_shadow_from_swap_cache(entry);
 	}
 }
 
@@ -1042,13 +1048,15 @@ int free_swap_and_cache(swp_entry_t entry)
 {
 	struct swap_info_struct *p;
 	struct page *page = NULL;
+	unsigned char usage = 1;
 
 	if (non_swap_entry(entry))
 		return 1;
 
 	p = swap_info_get(entry);
 	if (p) {
-		if (swap_entry_free(p, entry, 1) == SWAP_HAS_CACHE) {
+		usage = swap_entry_free(p, entry, 1);
+		if (usage == SWAP_HAS_CACHE) {
 			page = find_get_page(swap_address_space(entry),
 						entry.val);
 			if (page && !trylock_page(page)) {
@@ -1058,6 +1066,8 @@ int free_swap_and_cache(swp_entry_t entry)
 		}
 		spin_unlock(&p->lock);
 	}
+	if (!usage)
+		clear_shadow_from_swap_cache(entry);
 	if (page) {
 		/*
 		 * Not mapped elsewhere, or swap space full? Free it!
@@ -2020,6 +2030,7 @@ SYSCALL_DEFINE1(swapoff, const char __user *, specialfile)
 	vfree(frontswap_map);
 	/* Destroy swap account information */
 	swap_cgroup_swapoff(p->type);
+	clear_shadows_from_swap_cache(p->type);
 
 	inode = mapping->host;
 	if (S_ISBLK(inode->i_mode)) {

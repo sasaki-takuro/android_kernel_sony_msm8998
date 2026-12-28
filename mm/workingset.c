@@ -156,7 +156,7 @@
 #ifdef CONFIG_LRU_GEN
 /*
  * Reserve 1 tag bit immediately above RADIX_TREE_EXCEPTIONAL_SHIFT so legacy
- * shadows (tag=0) and MGLRU file shadows (tag=1) never collide across runtime
+ * shadows (tag=0) and MGLRU shadows (tag=1) never collide across runtime
  * enabled (0x0 <-> 0x1) transitions.
  */
 #define SHADOW_TAG_SHIFT	1
@@ -233,10 +233,6 @@ static void *lru_gen_eviction(struct page *page)
 	int type = page_is_file_cache(page);
 	int refs, tier, hist;
 
-	/* Phase 2 handles file cache workingset refault only. */
-	if (!type)
-		return NULL;
-
 	if (!mem_cgroup_disabled()) {
 		if (unlikely(!memcg))
 			return NULL;
@@ -269,9 +265,6 @@ static void lru_gen_refault(struct page *page, void *shadow)
 	unsigned long token_seq, min_seq, delta;
 	int tier, hist;
 	int type = page_is_file_cache(page);
-
-	if (!type)
-		return;
 
 	if (!lru_gen_unpack_shadow(shadow, &zone, &memcgid, &tier, &token_seq))
 		return;
@@ -393,8 +386,10 @@ void *workingset_eviction(struct address_space *mapping, struct page *page)
 	if (lru_gen_enabled()) {
 		void *shadow = lru_gen_eviction(page);
 
-		if (shadow)
+		if (shadow || !page_is_file_cache(page))
 			return shadow;
+	} else if (!page_is_file_cache(page)) {
+		return NULL;
 	}
 
 	eviction = atomic_long_inc_return(&zone->inactive_age);
@@ -418,6 +413,9 @@ void workingset_refault(struct page *page, void *shadow)
 		lru_gen_refault(page, shadow);
 		return;
 	}
+
+	if (!page_is_file_cache(page))
+		return;
 
 	if (!unpack_shadow(shadow, &zone, &refault_distance))
 		return;

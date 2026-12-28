@@ -658,8 +658,16 @@ static int __remove_mapping(struct address_space *mapping, struct page *page,
 
 	if (PageSwapCache(page)) {
 		swp_entry_t swap = { .val = page_private(page) };
+		void *shadow = NULL;
+
+		/*
+		 * Record MGLRU anon workingset eviction before
+		 * mem_cgroup_swapout() clears page->mem_cgroup.
+		 */
+		if (reclaimed && lru_gen_enabled())
+			shadow = workingset_eviction(mapping, page);
 		mem_cgroup_swapout(page, swap);
-		__delete_from_swap_cache(page);
+		__delete_from_swap_cache(page, shadow);
 		spin_unlock_irqrestore(&mapping->tree_lock, flags);
 		mem_cgroup_end_page_stat(memcg);
 		swapcache_free(swap);

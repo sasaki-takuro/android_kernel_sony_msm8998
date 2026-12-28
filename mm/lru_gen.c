@@ -1481,22 +1481,36 @@ static int get_type_to_scan(struct lruvec *lruvec, int swappiness,
 
 	/*
 	 * Both types are at the same oldest generation.
-	 * Respect CONFIG_BALANCE_ANON_FILE_RECLAIM=y and swappiness, while
-	 * applying gentle bias toward anon if file tier-0 is refaulting
-	 * heavily (anon workingset refault is deferred to Phase 3).
+	 * Compare swappiness-weighted tier-0 refault rates for anon vs file;
+	 * fall back to size-weighted balance under
+	 * CONFIG_BALANCE_ANON_FILE_RECLAIM (or priority 0) when refault errors
+	 * tie (e.g. both zero).
 	 */
-	if (IS_ENABLED(CONFIG_BALANCE_ANON_FILE_RECLAIM) || !sc->priority) {
-		unsigned long anon_gain = max(swappiness, 1);
-		unsigned long file_gain = max(200 - swappiness, 1);
-		struct ctrl_pos file_sp;
+	{
+		int anon_gain = max(swappiness, 1);
+		int file_gain = max(200 - swappiness, 1);
+		struct ctrl_pos anon_pos, file_pos;
+		u64 file_err, anon_err;
 
-		read_ctrl_pos(lruvec, 1, 0, 1, &file_sp);
-		if (file_sp.refaulted * 4 > file_sp.total + 1)
-			anon_gain = min(anon_gain * 2, 200UL);
+		read_ctrl_pos(lruvec, 0, 0, file_gain, &anon_pos);
+		read_ctrl_pos(lruvec, 1, 0, anon_gain, &file_pos);
 
-		if ((u64)anon_nr * anon_gain > (u64)file_nr * file_gain)
+		file_err = (u64)file_pos.refaulted *
+			   max(anon_pos.total, 1UL) * file_pos.gain;
+		anon_err = (u64)anon_pos.refaulted *
+			   max(file_pos.total, 1UL) * anon_pos.gain;
+
+		if (file_err > anon_err)
 			return 0;
-		return 1;
+		if (anon_err > file_err)
+			return 1;
+
+		if (IS_ENABLED(CONFIG_BALANCE_ANON_FILE_RECLAIM) ||
+		    !sc->priority) {
+			if ((u64)anon_nr * anon_gain > (u64)file_nr * file_gain)
+				return 0;
+			return 1;
+		}
 	}
 
 	return 1;
