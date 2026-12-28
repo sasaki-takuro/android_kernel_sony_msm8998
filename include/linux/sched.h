@@ -1577,9 +1577,11 @@ struct sched_rt_entity {
 	unsigned short on_rq;
 	unsigned short on_list;
 
+#ifdef CONFIG_SCHED_TUNE
 	/* Accesses for these must be guarded by rq->lock of the task's rq */
 	bool schedtune_enqueued;
 	struct hrtimer schedtune_timer;
+#endif
 
 	struct sched_rt_entity *back;
 #ifdef CONFIG_RT_GROUP_SCHED

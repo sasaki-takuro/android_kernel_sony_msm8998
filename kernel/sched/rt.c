@@ -985,6 +985,7 @@ static int sched_rt_runtime_exceeded(struct rt_rq *rt_rq)
 	return 0;
 }
 
+#ifdef CONFIG_SCHED_TUNE
 #define RT_SCHEDTUNE_INTERVAL 50000000ULL
 
 static enum hrtimer_restart rt_schedtune_timer(struct hrtimer *timer)
@@ -1048,6 +1049,7 @@ static void start_schedtune_timer(struct sched_rt_entity *rt_se)
 	hrtimer_start(timer, ns_to_ktime(RT_SCHEDTUNE_INTERVAL),
 			HRTIMER_MODE_REL_PINNED);
 }
+#endif /* CONFIG_SCHED_TUNE */
 
 /*
  * Update the current task's runtime statistics. Skip current tasks that
@@ -1480,6 +1482,7 @@ enqueue_task_rt(struct rq *rq, struct task_struct *p, int flags)
 		enqueue_pushable_task(rq, p);
 	*per_cpu_ptr(&incoming_rt_task, cpu_of(rq)) = false;
 
+#ifdef CONFIG_SCHED_TUNE
 	if (!schedtune_task_boost(p))
 		return;
 
@@ -1506,6 +1509,7 @@ enqueue_task_rt(struct rq *rq, struct task_struct *p, int flags)
 	rt_se->schedtune_enqueued = true;
 	schedtune_enqueue_task(p, cpu_of(rq));
 	cpufreq_update_this_cpu(rq, SCHED_CPUFREQ_RT);
+#endif
 }
 
 static void dequeue_task_rt(struct rq *rq, struct task_struct *p, int flags)
@@ -1523,6 +1527,7 @@ static void dequeue_task_rt(struct rq *rq, struct task_struct *p, int flags)
 
 	dequeue_pushable_task(rq, p);
 
+#ifdef CONFIG_SCHED_TUNE
 	if (!rt_se->schedtune_enqueued)
 		return;
 
@@ -1535,6 +1540,7 @@ static void dequeue_task_rt(struct rq *rq, struct task_struct *p, int flags)
 	rt_se->schedtune_enqueued = false;
 	schedtune_dequeue_task(p, cpu_of(rq));
 	cpufreq_update_this_cpu(rq, SCHED_CPUFREQ_RT);
+#endif
 }
 
 /*
@@ -1622,6 +1628,7 @@ task_may_not_preempt(struct task_struct *task, int cpu)
 		     & (HARDIRQ_MASK | SOFTIRQ_MASK))));
 }
 
+#ifdef CONFIG_SCHED_TUNE
 /*
  * Perform a schedtune dequeue and cancelation of boost timers if needed.
  * Should be called only with the rq->lock held.
@@ -1647,6 +1654,9 @@ static void schedtune_dequeue_rt(struct rq *rq, struct task_struct *p)
 	schedtune_dequeue_task(p, task_cpu(p));
 	cpufreq_update_this_cpu(rq, SCHED_CPUFREQ_RT);
 }
+#else
+static inline void schedtune_dequeue_rt(struct rq *rq, struct task_struct *p) { }
+#endif
 
 static int
 select_task_rq_rt(struct task_struct *p, int cpu, int sd_flag, int flags,
@@ -1694,6 +1704,7 @@ select_task_rq_rt(struct task_struct *p, int cpu, int sd_flag, int flags,
 	*per_cpu_ptr(&incoming_rt_task, cpu) = true;
 	rcu_read_unlock();
 out:
+#ifdef CONFIG_SCHED_TUNE
 	/*
 	 * If previous CPU was different, make sure to cancel any active
 	 * schedtune timers and deboost.
@@ -1706,6 +1717,7 @@ out:
 		schedtune_dequeue_rt(prq, p);
 		raw_spin_unlock_irqrestore(&prq->lock, fl);
 	}
+#endif
 
 	return cpu;
 }
